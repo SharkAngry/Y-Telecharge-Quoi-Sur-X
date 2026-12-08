@@ -18,7 +18,8 @@ Une ligne mal formée est signalée; les autres chansons continuent d'être trai
 
 ## Installation
 
-Depuis ce dossier, crée un environnement virtuel :
+Python 3.10 ou plus récent est requis. Depuis ce dossier, crée un environnement
+virtuel :
 
 ```bash
 python -m venv .venv
@@ -77,22 +78,26 @@ python main.py morceaux.txt --output ./musique --report ./rapport.json
   scraping de résultats n'est pas autorisé sans approbation.
 
 Les licences inconnues ou absentes ne sont jamais traitées comme une permission.
-Le téléchargement conserve le format audio source; aucune conversion ni
-contournement de DRM/protection n'est effectué.
+Si le téléchargement autorisé le mieux classé échoue, l'outil essaie le
+candidat autorisé suivant. Il conserve le format audio source; aucune conversion
+ni contournement de DRM/protection n'est effectué.
 
 ## Résultats et codes de sortie
 
 Chaque titre garde son statut, les candidats, le score de correspondance, les
-informations de licence/permission et les erreurs par source dans le rapport.
-Les recherches et téléchargements continuent pour les autres titres après une
-erreur.
+informations de licence/permission, les erreurs par source et un indicateur si
+une panne a rendu la recherche incomplète. Les recherches et téléchargements
+continuent pour les autres titres après une erreur. Si une autre source est
+téléchargée au lieu du meilleur résultat global, la CLI affiche aussi ce
+meilleur résultat et sa permission.
 
 - `0` : tous les titres ont été téléchargés.
 - `2` : fichier d'entrée illisible ou lignes mal formées.
-- `3` : au moins un titre n'a pas de correspondance fiable avec une source
-  explicitement autorisée.
+- `3` : au moins un titre dont les recherches sont terminées n'a pas de
+  correspondance fiable avec une source explicitement autorisée.
 - `4` : erreur de source, de réseau ou de téléchargement; la recherche peut être
-  incomplète.
+  incomplète. Ce code est prioritaire sur `3` si une panne empêche de conclure
+  sur l'autorisation.
 
 Une clé facultative manquante n'est pas, à elle seule, une erreur de lot.
 
