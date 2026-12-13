@@ -396,14 +396,13 @@ def _safe_filename_component(value: str) -> str:
 def _has_download_authorization(candidate: Candidate) -> bool:
     if candidate.permission.state is PermissionState.DENIED:
         return False
+    if candidate.permission.state is PermissionState.ALLOWED:
+        return True
+    # YouTube's UNKNOWN status means the rights were not determined; it is
+    # not treated as an explicit denial. Keep the original status in reports.
     return (
-        candidate.permission.state is PermissionState.ALLOWED
-        or (
-            candidate.source == "youtube"
-            and candidate.download_authorization is not None
-            and candidate.download_authorization.basis
-            is AuthorizationBasis.USER_ATTESTATION
-        )
+        candidate.source == "youtube"
+        and candidate.permission.state is PermissionState.UNKNOWN
     )
 
 

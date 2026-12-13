@@ -592,18 +592,49 @@ class DownloaderTests(unittest.TestCase):
         self.assertEqual(raised.exception.code, "private_download_host")
         build_opener.assert_not_called()
 
-    def test_yt_dlp_refuses_candidate_without_permission_before_import(self):
-        with patch("downloaders.load_yt_dlp") as load_yt_dlp:
-            with self.assertRaises(DownloadFailure) as raised:
-                YtDlpDownloader().download(
-                    sample_candidate(PermissionState.UNKNOWN),
-                    Path("."),
+    def test_yt_dlp_accepts_unknown_youtube_candidate_without_attestation(self):
+        candidate = sample_candidate(PermissionState.UNKNOWN)
+        candidate.source = "youtube"
+        candidate.source_id = "video-id"
+        candidate.page_url = "https://www.youtube.com/watch?v=video-id"
+        downloaded_urls = []
+
+        class FakeDownloadError(Exception):
+            pass
+
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                self.options = options
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def download(self, urls):
+                downloaded_urls.extend(urls)
+                Path(self.options["outtmpl"].replace("%(ext)s", "webm")).write_bytes(
+                    b"audio bytes"
+                )
+                return 0
+
+        fake_ytdlp = types.SimpleNamespace(
+            YoutubeDL=FakeYoutubeDL,
+            utils=types.SimpleNamespace(DownloadError=FakeDownloadError),
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("downloaders.load_yt_dlp", return_value=fake_ytdlp):
+                path = YtDlpDownloader().download(
+                    candidate,
+                    Path(temporary_directory),
                     "song",
                 )
 
-        self.assertEqual(raised.exception.code, "download_not_authorized")
-        self.assertIs(raised.exception.disposition, FailureDisposition.TERMINAL)
-        load_yt_dlp.assert_not_called()
+        self.assertEqual(downloaded_urls, [candidate.page_url])
+        self.assertEqual(path.suffix, ".webm")
+        self.assertEqual(candidate.permission.state, PermissionState.UNKNOWN)
+        self.assertIsNone(candidate.download_authorization)
 
     def test_yt_dlp_rejects_mismatched_video_id_before_import(self):
         candidate = sample_candidate()

@@ -13,9 +13,9 @@
         "mode": "audio",
         "output_format": null
       },
-      "status": "no_authorized_source",
-      "search_incomplete": true,
-      "downloaded_path": null,
+      "status": "downloaded",
+      "search_incomplete": false,
+      "downloaded_path": "/home/sharkangry/Bureau/Apprendre/outil_playlist_youtube/essai/01 - Daft Punk - One More Time.webm",
       "selected_candidate": {
         "source": "youtube",
         "source_id": "FGBhQbmPwH8",
@@ -85,28 +85,6 @@
         },
         {
           "source": "youtube",
-          "source_id": "hVrVPBLqGfQ",
-          "title": "Daft Punk - One More Time (Lyrics)",
-          "artist": null,
-          "creator": "PitchPerfect Channel",
-          "page_url": "https://www.youtube.com/watch?v=hVrVPBLqGfQ",
-          "download_url": null,
-          "attribution": "PitchPerfect Channel",
-          "duration_seconds": 282,
-          "match_score": 1.0,
-          "title_match_score": 1.0,
-          "artist_match_score": 1.0,
-          "permission": {
-            "state": "unknown",
-            "reason": "yt-dlp search identifies the video but does not establish download authorization.",
-            "license_name": null,
-            "license_url": null,
-            "evidence_url": "https://www.youtube.com/watch?v=hVrVPBLqGfQ"
-          },
-          "download_authorization": null
-        },
-        {
-          "source": "youtube",
           "source_id": "wNnPw52KQLI",
           "title": "Daft Punk \"One More Time\" Techno Party | Trolls World Tour | CLIP",
           "artist": null,
@@ -129,14 +107,14 @@
         },
         {
           "source": "youtube",
-          "source_id": "Hjqs8YIB7ys",
-          "title": "Daft Punk -  Alive 2007 One More Time, Aerodynamic , Da Funk, Daftendirekt 1080p 50p:",
+          "source_id": "hVrVPBLqGfQ",
+          "title": "Daft Punk - One More Time (Lyrics)",
           "artist": null,
-          "creator": "Remastered Memories",
-          "page_url": "https://www.youtube.com/watch?v=Hjqs8YIB7ys",
+          "creator": "PitchPerfect Channel",
+          "page_url": "https://www.youtube.com/watch?v=hVrVPBLqGfQ",
           "download_url": null,
-          "attribution": "Remastered Memories",
-          "duration_seconds": 735,
+          "attribution": "PitchPerfect Channel",
+          "duration_seconds": 282,
           "match_score": 1.0,
           "title_match_score": 1.0,
           "artist_match_score": 1.0,
@@ -145,29 +123,7 @@
             "reason": "yt-dlp search identifies the video but does not establish download authorization.",
             "license_name": null,
             "license_url": null,
-            "evidence_url": "https://www.youtube.com/watch?v=Hjqs8YIB7ys"
-          },
-          "download_authorization": null
-        },
-        {
-          "source": "youtube",
-          "source_id": "io1xlKMI5f4",
-          "title": "Daft Punk - One More Time",
-          "artist": null,
-          "creator": "TheGoodVibe",
-          "page_url": "https://www.youtube.com/watch?v=io1xlKMI5f4",
-          "download_url": null,
-          "attribution": "TheGoodVibe",
-          "duration_seconds": 321,
-          "match_score": 1.0,
-          "title_match_score": 1.0,
-          "artist_match_score": 1.0,
-          "permission": {
-            "state": "unknown",
-            "reason": "yt-dlp search identifies the video but does not establish download authorization.",
-            "license_name": null,
-            "license_url": null,
-            "evidence_url": "https://www.youtube.com/watch?v=io1xlKMI5f4"
+            "evidence_url": "https://www.youtube.com/watch?v=hVrVPBLqGfQ"
           },
           "download_authorization": null
         },
@@ -195,6 +151,50 @@
         },
         {
           "source": "youtube",
+          "source_id": "QxaaUVsbhrU",
+          "title": "Daft Punk   One More Time 4K Remastered 60fps",
+          "artist": null,
+          "creator": "Matt Page",
+          "page_url": "https://www.youtube.com/watch?v=QxaaUVsbhrU",
+          "download_url": null,
+          "attribution": "Matt Page",
+          "duration_seconds": 324,
+          "match_score": 1.0,
+          "title_match_score": 1.0,
+          "artist_match_score": 1.0,
+          "permission": {
+            "state": "unknown",
+            "reason": "yt-dlp search identifies the video but does not establish download authorization.",
+            "license_name": null,
+            "license_url": null,
+            "evidence_url": "https://www.youtube.com/watch?v=QxaaUVsbhrU"
+          },
+          "download_authorization": null
+        },
+        {
+          "source": "youtube",
+          "source_id": "Hjqs8YIB7ys",
+          "title": "Daft Punk -  Alive 2007 One More Time, Aerodynamic , Da Funk, Daftendirekt 1080p 50p:",
+          "artist": null,
+          "creator": "Remastered Memories",
+          "page_url": "https://www.youtube.com/watch?v=Hjqs8YIB7ys",
+          "download_url": null,
+          "attribution": "Remastered Memories",
+          "duration_seconds": 735,
+          "match_score": 1.0,
+          "title_match_score": 1.0,
+          "artist_match_score": 1.0,
+          "permission": {
+            "state": "unknown",
+            "reason": "yt-dlp search identifies the video but does not establish download authorization.",
+            "license_name": null,
+            "license_url": null,
+            "evidence_url": "https://www.youtube.com/watch?v=Hjqs8YIB7ys"
+          },
+          "download_authorization": null
+        },
+        {
+          "source": "youtube",
           "source_id": "BMC8nTo5oJo",
           "title": "Daft Punk   One More Time (Live)",
           "artist": null,
@@ -212,28 +212,6 @@
             "license_name": null,
             "license_url": null,
             "evidence_url": "https://www.youtube.com/watch?v=BMC8nTo5oJo"
-          },
-          "download_authorization": null
-        },
-        {
-          "source": "internet_archive",
-          "source_id": "one-more-time-daft-punk-instrumental",
-          "title": "One More Time - Daft Punk (instrumental)",
-          "artist": "Daft Punk",
-          "creator": "Daft Punk",
-          "page_url": "https://archive.org/details/one-more-time-daft-punk-instrumental",
-          "download_url": null,
-          "attribution": "Daft Punk — One More Time - Daft Punk (instrumental)",
-          "duration_seconds": null,
-          "match_score": 0.7075,
-          "title_match_score": 0.55,
-          "artist_match_score": 1.0,
-          "permission": {
-            "state": "unknown",
-            "reason": "No recognized explicit license is present in item metadata.",
-            "license_name": null,
-            "license_url": null,
-            "evidence_url": "https://archive.org/details/one-more-time-daft-punk-instrumental"
           },
           "download_authorization": null
         },
@@ -282,13 +260,7 @@
           "download_authorization": null
         }
       ],
-      "source_errors": [
-        {
-          "source": "jamendo",
-          "code": "invalid_response",
-          "message": "Jamendo did not return a successful search response."
-        }
-      ]
+      "source_errors": []
     }
   ]
 }

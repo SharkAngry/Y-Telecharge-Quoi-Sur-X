@@ -2,8 +2,8 @@
 
 La CLI lit une liste de chansons, cherche des correspondances selon le pipeline
 choisi et écrit dans `results.json` les candidats des sources effectivement
-consultées. Elle ne télécharge que les correspondances suffisamment fiables
-avec une permission explicite.
+consultées. Elle ne télécharge que les correspondances suffisamment fiables et
+respecte la politique de permission propre à chaque source.
 
 ## Entrée
 
@@ -57,12 +57,16 @@ python main.py morceaux.txt --mode video --format mp4
 python main.py morceaux.txt --mode video --format webm
 ```
 
-Après avoir examiné un résultat YouTube dans le rapport, l'utilisateur peut
-attester son autorisation pour cet identifiant :
+Les résultats YouTube ont le statut `unknown`, car l'outil ne détermine pas
+les droits associés à une vidéo. Ce statut n'empêche pas le téléchargement :
+les candidats YouTube suffisamment fiables sont essayés sans attestation
+préalable. Le statut `unknown` reste inchangé dans les rapports. Une permission
+explicitement `denied` bloque toujours le téléchargement. Les restrictions
+d'accès et protections techniques de YouTube ne sont pas contournées.
 
-```bash
-python main.py morceaux.txt --authorize-youtube VIDEO_ID
-```
+L'option facultative `--authorize-youtube VIDEO_ID` reste disponible pour
+consigner une attestation utilisateur, mais elle n'est plus nécessaire pour
+lancer le téléchargement et ne peut pas contourner un refus explicite.
 
 Sans `--format`, le mode audio conserve le format source et le mode vidéo
 sélectionne MP4. Les combinaisons audio/vidéo incompatibles sont refusées.
@@ -70,7 +74,7 @@ En mode audio, MP3, FLAC et WAV sont convertis avec FFmpeg si le format source
 est différent; si le fichier est déjà au format demandé, FFmpeg n'est pas requis.
 
 En mode AUDIO, YouTube est recherché en premier et son candidat suffisamment
-fiable et autorisé est tenté avant toute autre source. Si la recherche se
+fiable est tenté avant toute autre source, même si sa permission reste `unknown`. Si la recherche se
 termine normalement sans candidat exploitable, ou si une erreur récupérable
 survient, la recherche continue dans l'ordre Jamendo, Internet Archive puis
 Openverse. Une restriction ou une erreur terminale arrête le fallback. Un
@@ -121,12 +125,13 @@ python main.py morceaux.txt --output ./musique --report ./rapport.json
 - **Openverse** : conserve la licence annoncée, son URL et la page source; les
   métadonnées de licence ne constituent pas une vérification juridique
   indépendante.
-- **YouTube** : les vidéos sont recherchées et identifiées avec yt-dlp; ces capacités
-  techniques ne constituent pas une autorisation. Les résultats restent
-  `unknown` sauf attestation explicite de l'utilisateur avec
-  `--authorize-youtube VIDEO_ID`. Cette attestation est enregistrée séparément
-  des métadonnées de licence et n'est pas une vérification juridique. Les
-  restrictions d'accès ne sont jamais contournées.
+- **YouTube** : les vidéos sont recherchées et identifiées avec yt-dlp. Les
+  résultats restent `unknown`, car les droits ne sont pas déterminés par l'outil.
+  Ce statut n'empêche pas de tenter le téléchargement d'un candidat suffisamment
+  fiable. Une permission explicitement `denied` reste bloquante. L'attestation
+  facultative `--authorize-youtube VIDEO_ID` est conservée séparément des
+  métadonnées, mais n'est plus requise. Les restrictions d'accès ne sont jamais
+  contournées.
 - **Free Music Archive** n'est pas interrogé : son API publique est fermée et le
   scraping de résultats n'est pas autorisé sans approbation.
 
@@ -156,7 +161,7 @@ permission.
   formées, ou impossibilité de créer le dossier de sortie; sauf si une erreur
   opérationnelle de code `4` est aussi présente.
 - `3` : au moins un titre dont les recherches sont terminées n'a pas de
-  correspondance fiable avec une source explicitement autorisée.
+  correspondance fiable admissible selon la politique de sa source.
 - `4` : erreur de source, de réseau, de téléchargement ou d'écriture du rapport;
   la recherche peut être incomplète.
 - `5` : aucun résultat YouTube compatible n'est disponible pour le mode vidéo.

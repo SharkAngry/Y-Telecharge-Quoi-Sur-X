@@ -261,10 +261,15 @@ class YtDlpDownloader:
             and candidate.download_authorization.basis
             is AuthorizationBasis.USER_ATTESTATION
         )
+        youtube_unknown_is_downloadable = (
+            candidate.source == "youtube"
+            and candidate.permission.state is PermissionState.UNKNOWN
+        )
         if (
             candidate.permission.state is PermissionState.DENIED
             or (
                 candidate.permission.state is not PermissionState.ALLOWED
+                and not youtube_unknown_is_downloadable
                 and not user_attested
             )
         ):

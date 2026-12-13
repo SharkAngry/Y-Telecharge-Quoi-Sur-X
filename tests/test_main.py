@@ -61,7 +61,7 @@ class StaticConnector:
 
 
 class MainTests(unittest.TestCase):
-    def test_video_mode_downloads_authorized_youtube_result(self):
+    def test_video_mode_downloads_unknown_youtube_result_without_attestation(self):
         youtube_candidate = candidate(
             source="youtube",
             permission=PermissionState.UNKNOWN,
@@ -100,8 +100,6 @@ class MainTests(unittest.TestCase):
                             str(output_dir),
                             "--mode",
                             "video",
-                            "--authorize-youtube",
-                            "video-id",
                         ],
                     ):
                         with contextlib.redirect_stdout(io.StringIO()):
@@ -139,10 +137,10 @@ class MainTests(unittest.TestCase):
             )
             self.assertEqual(errors[0]["line_number"], 3)
 
-    def test_no_authorized_candidate_is_reported_and_preserved(self):
+    def test_weak_youtube_match_is_reported_without_download(self):
         youtube_candidate = candidate(
             source="youtube",
-            title="Artist - Song official audio",
+            title="Unrelated recording",
             artist=None,
             permission=PermissionState.UNKNOWN,
             download_url=None,
@@ -164,7 +162,7 @@ class MainTests(unittest.TestCase):
 
             report = json.loads((output_dir / "results.json").read_text(encoding="utf-8"))
             self.assertEqual(exit_code, main.EXIT_NO_AUTHORIZED_SOURCE)
-            self.assertEqual(report["tracks"][0]["status"], "no_authorized_source")
+            self.assertEqual(report["tracks"][0]["status"], "no_confident_match")
             self.assertEqual(report["tracks"][0]["candidates"][0]["source"], "youtube")
             self.assertEqual(
                 report["tracks"][0]["candidates"][0]["permission"]["state"],
@@ -217,7 +215,7 @@ class MainTests(unittest.TestCase):
     def test_video_confident_youtube_match_without_authorization_returns_code_three(self):
         youtube_candidate = candidate(
             source="youtube",
-            permission=PermissionState.UNKNOWN,
+            permission=PermissionState.DENIED,
             download_url=None,
         )
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -256,7 +254,7 @@ class MainTests(unittest.TestCase):
     def test_malformed_input_takes_priority_over_unmatched_tracks(self):
         youtube_candidate = candidate(
             source="youtube",
-            permission=PermissionState.UNKNOWN,
+            permission=PermissionState.DENIED,
             download_url=None,
         )
         with tempfile.TemporaryDirectory() as temporary_directory:
@@ -327,7 +325,7 @@ class MainTests(unittest.TestCase):
             source="youtube",
             title="Artist - Song",
             artist=None,
-            permission=PermissionState.UNKNOWN,
+            permission=PermissionState.DENIED,
             download_url=None,
         )
         youtube_candidate.source_id = "actual-video-id"
@@ -580,7 +578,7 @@ class MainTests(unittest.TestCase):
             source="youtube",
             title="Artist - Song",
             artist=None,
-            permission=PermissionState.UNKNOWN,
+            permission=PermissionState.DENIED,
             download_url=None,
         )
         jamendo_candidate = candidate(source="jamendo", title="Song", artist="Artist")
@@ -685,7 +683,7 @@ class OrchestratorTests(unittest.TestCase):
         self.assertIsNone(match.download_authorization)
         ytdlp_downloader.assert_not_called()
 
-    def test_video_mode_does_not_use_non_youtube_downloaders(self):
+    def test_video_mode_tries_youtube_but_never_uses_non_youtube_downloaders(self):
         track = TrackRequest("Artist", "Song", 1)
         youtube_match = candidate(
             source="youtube",
@@ -706,18 +704,23 @@ class OrchestratorTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as temporary_directory:
             with patch("orchestrator.HttpDownloader") as http_downloader:
-                outcomes = run_batch(
-                    [track],
-                    [archive, youtube],
-                    Path(temporary_directory),
-                    options,
-                )
+                with patch("orchestrator.YtDlpDownloader") as ytdlp_downloader:
+                    ytdlp_downloader.return_value.download.side_effect = DownloadFailure(
+                        "youtube", "network_error", "offline"
+                    )
+                    outcomes = run_batch(
+                        [track],
+                        [archive, youtube],
+                        Path(temporary_directory),
+                        options,
+                    )
 
         self.assertEqual(events, ["search:youtube"])
-        self.assertEqual(outcomes[0].status, TrackStatus.NO_AUTHORIZED_SOURCE)
+        self.assertEqual(outcomes[0].status, TrackStatus.DOWNLOAD_ERROR)
         self.assertEqual(outcomes[0].candidates, [youtube_match])
         self.assertEqual(outcomes[0].download_options.output_format.value, "mp4")
         self.assertEqual(youtube_match.permission.state, PermissionState.UNKNOWN)
+        ytdlp_downloader.return_value.download.assert_called_once()
         http_downloader.assert_not_called()
 
     def test_explicit_audio_format_is_passed_through_ytdlp_and_media_processing(self):
@@ -790,7 +793,7 @@ class OrchestratorTests(unittest.TestCase):
             source="youtube",
             title="Artist - Song",
             artist=None,
-            permission=PermissionState.UNKNOWN,
+            permission=PermissionState.DENIED,
             download_url=None,
         )
         authorized = candidate(source="jamendo", title="Song", artist="Artist")
@@ -1238,7 +1241,7 @@ class OrchestratorTests(unittest.TestCase):
         self.assertIsNone(outcomes[0].downloaded_path)
         http_downloader.assert_not_called()
 
-    def test_youtube_unknown_permission_requires_attestation_for_exact_video_id(self):
+    def test_youtube_unknown_permission_downloads_without_attestation(self):
         track = TrackRequest("Artist", "Song", 1)
         match = candidate(
             source="youtube",
@@ -1248,18 +1251,26 @@ class OrchestratorTests(unittest.TestCase):
         match.source_id = "video-id"
         match.page_url = "https://www.youtube.com/watch?v=video-id"
 
+        class FakeYtDlpDownloader:
+            def download(self, selected, output_dir, file_stem, download_options):
+                path = output_dir / f"{file_stem}.webm"
+                path.write_bytes(b"audio bytes")
+                return path
+
         with tempfile.TemporaryDirectory() as temporary_directory:
-            with patch("orchestrator.YtDlpDownloader") as ytdlp_downloader:
+            with patch("orchestrator.YtDlpDownloader", FakeYtDlpDownloader):
                 outcomes = run_batch(
                     [track],
                     [StaticConnector("youtube", [match])],
                     Path(temporary_directory),
-                    authorized_youtube_ids={"different-video-id"},
                 )
 
-        self.assertEqual(outcomes[0].status, TrackStatus.NO_AUTHORIZED_SOURCE)
+        self.assertEqual(outcomes[0].status, TrackStatus.DOWNLOADED)
         self.assertIsNone(match.download_authorization)
-        ytdlp_downloader.assert_not_called()
+        self.assertEqual(match.permission.state, PermissionState.UNKNOWN)
+        candidate_report = report_dict(outcomes, [])["tracks"][0]["selected_candidate"]
+        self.assertEqual(candidate_report["permission"]["state"], "unknown")
+        self.assertIsNone(candidate_report["download_authorization"])
 
     def test_similar_but_different_title_is_not_downloaded(self):
         near_match = candidate(title="Songwriter")
