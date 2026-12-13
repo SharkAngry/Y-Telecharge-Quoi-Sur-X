@@ -1,20 +1,24 @@
+from http.client import IncompleteRead
 import ipaddress
 import os
 import socket
 import tempfile
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from models import Candidate, PermissionState
-
-
-class DownloadFailure(Exception):
-    def __init__(self, source: str, code: str, message: str):
-        super().__init__(message)
-        self.source = source
-        self.code = code
+from download_errors import DownloadFailure
+from media_processing import FFMPEG_INSTALL_HINT, find_ffmpeg
+from models import (
+    AuthorizationBasis,
+    Candidate,
+    DownloadOptions,
+    MediaMode,
+    PermissionState,
+    VideoContainer,
+)
+from yt_dlp_support import YtDlpUnavailable, classify_yt_dlp_error, load_yt_dlp
 
 
 class _PublicHttpsRedirectHandler(HTTPRedirectHandler):
@@ -30,15 +34,24 @@ class _PublicHttpsRedirectHandler(HTTPRedirectHandler):
 
 
 def _validate_public_https_url(url: str, source: str) -> None:
-    parsed = urlparse(url)
-    if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
+    try:
+        parsed = urlparse(url)
+        hostname = parsed.hostname
+    except ValueError as exc:
+        raise DownloadFailure(
+            source,
+            "invalid_download_url",
+            "Only public HTTPS URLs without embedded credentials are accepted.",
+        ) from exc
+
+    if parsed.scheme != "https" or not hostname or parsed.username or parsed.password:
         raise DownloadFailure(
             source,
             "invalid_download_url",
             "Only public HTTPS URLs without embedded credentials are accepted.",
         )
 
-    hostname = parsed.hostname.lower()
+    hostname = hostname.lower()
     if hostname == "localhost" or hostname.endswith((".localhost", ".local")):
         raise DownloadFailure(
             source, "private_download_host", "Local network destinations are not allowed."
@@ -98,12 +111,24 @@ class HttpDownloader:
         "application/ogg": ".ogg",
     }
 
-    def download(self, candidate: Candidate, output_dir: Path, file_stem: str) -> Path:
+    def download(
+        self,
+        candidate: Candidate,
+        output_dir: Path,
+        file_stem: str,
+        download_options: DownloadOptions = DownloadOptions(),
+    ) -> Path:
         if candidate.permission.state is not PermissionState.ALLOWED:
             raise DownloadFailure(
                 candidate.source,
                 "download_not_authorized",
                 "The candidate does not have explicit download permission.",
+            )
+        if download_options.mode is not MediaMode.AUDIO:
+            raise DownloadFailure(
+                candidate.source,
+                "unsupported_media_mode",
+                "The HTTP downloader supports audio files only.",
             )
         if not candidate.download_url:
             raise DownloadFailure(
@@ -114,10 +139,15 @@ class HttpDownloader:
                 candidate.source, "invalid_download_url", "Only HTTPS download URLs are accepted."
             )
 
-        request = Request(
-            candidate.download_url,
-            headers={"User-Agent": "PlaylistAudioSearch/1.0"},
-        )
+        try:
+            request = Request(
+                candidate.download_url,
+                headers={"User-Agent": "PlaylistAudioSearch/1.0"},
+            )
+        except ValueError as exc:
+            raise DownloadFailure(
+                candidate.source, "invalid_download_url", str(exc)
+            ) from exc
         temporary_path = None
         try:
             with _safe_open(request, timeout=30, source=candidate.source) as response:
@@ -179,7 +209,7 @@ class HttpDownloader:
                 "file_exists",
                 f"Refusing to overwrite existing file: {output_path.name}",
             ) from exc
-        except (URLError, TimeoutError, OSError) as exc:
+        except (IncompleteRead, URLError, TimeoutError, OSError) as exc:
             raise DownloadFailure(candidate.source, "download_error", str(exc)) from exc
         finally:
             if temporary_path and temporary_path.exists():
@@ -187,23 +217,74 @@ class HttpDownloader:
 
 
 class YtDlpDownloader:
-    def download(self, candidate: Candidate, output_dir: Path, file_stem: str) -> Path:
-        if candidate.permission.state is not PermissionState.ALLOWED:
+    def download(
+        self,
+        candidate: Candidate,
+        output_dir: Path,
+        file_stem: str,
+        download_options: DownloadOptions = DownloadOptions(),
+    ) -> Path:
+        user_attested = (
+            candidate.download_authorization is not None
+            and candidate.download_authorization.basis
+            is AuthorizationBasis.USER_ATTESTATION
+        )
+        if (
+            candidate.permission.state is PermissionState.DENIED
+            or (
+                candidate.permission.state is not PermissionState.ALLOWED
+                and not user_attested
+            )
+        ):
             raise DownloadFailure(
                 candidate.source,
                 "download_not_authorized",
-                "The candidate does not have explicit download permission.",
+                "No source permission or explicit user attestation is available.",
             )
-        if not candidate.download_url:
+        if candidate.source != "youtube":
             raise DownloadFailure(
-                candidate.source, "missing_download_url", "No authorized URL is available."
+                candidate.source,
+                "unsupported_source",
+                "yt-dlp is only configured for YouTube candidates.",
             )
 
         try:
-            from yt_dlp import YoutubeDL
-        except ModuleNotFoundError as exc:
-            if exc.name != "yt_dlp":
-                raise
+            page = urlparse(candidate.page_url)
+            hostname = page.hostname
+        except ValueError as exc:
+            raise DownloadFailure(
+                candidate.source,
+                "invalid_video_url",
+                "A valid YouTube page URL is required.",
+            ) from exc
+        if (
+            page.scheme != "https"
+            or hostname not in {"youtube.com", "www.youtube.com"}
+            or page.path != "/watch"
+            or not candidate.source_id
+        ):
+            raise DownloadFailure(
+                candidate.source,
+                "invalid_video_url",
+                "A valid YouTube watch URL is required.",
+            )
+        video_ids = parse_qs(page.query, keep_blank_values=True).get("v", [])
+        if len(video_ids) != 1:
+            raise DownloadFailure(
+                candidate.source,
+                "invalid_video_url",
+                "The YouTube watch URL must contain exactly one video ID.",
+            )
+        if video_ids[0] != candidate.source_id:
+            raise DownloadFailure(
+                candidate.source,
+                "video_id_mismatch",
+                "The video ID in the YouTube URL does not match the candidate ID.",
+            )
+
+        try:
+            yt_dlp = load_yt_dlp()
+        except YtDlpUnavailable as exc:
             raise DownloadFailure(
                 candidate.source,
                 "missing_dependency",
@@ -212,28 +293,100 @@ class YtDlpDownloader:
 
         template = str(output_dir / f"{file_stem}.%(ext)s")
         options = {
-            "format": "bestaudio",
             "noplaylist": True,
             "outtmpl": template,
             "windowsfilenames": True,
         }
-        with YoutubeDL(options) as ydl:
-            result = ydl.download([candidate.download_url])
+        ffmpeg = None
+        if download_options.mode is MediaMode.VIDEO:
+            target_format = download_options.output_format
+            if not isinstance(target_format, VideoContainer):
+                raise DownloadFailure(
+                    candidate.source,
+                    "invalid_media_format",
+                    "VIDEO mode accepts only MP4 or WebM.",
+                )
+            target = target_format.value
+            ffmpeg = find_ffmpeg()
+            if ffmpeg:
+                audio_extension = "m4a" if target == "mp4" else "webm"
+                options["format"] = (
+                    f"best[ext={target}]"
+                    f"/bestvideo[ext={target}]+bestaudio[ext={audio_extension}]"
+                )
+                options["merge_output_format"] = target
+                options["ffmpeg_location"] = ffmpeg
+            else:
+                options["format"] = f"best[ext={target}]"
+        else:
+            options["format"] = "bestaudio"
+        try:
+            with yt_dlp.YoutubeDL(options) as ydl:
+                result = ydl.download([candidate.page_url])
+        except yt_dlp.utils.DownloadError as exc:
+            error_code = classify_yt_dlp_error(str(exc))
+            error_message = str(exc)
+            if (
+                download_options.mode is MediaMode.VIDEO
+                and ffmpeg is None
+                and error_code == "format_unavailable"
+            ):
+                error_code = "ffmpeg_required"
+                error_message = (
+                    "No single-file video in the requested container was available. "
+                    "FFmpeg may allow yt-dlp to merge separate streams. "
+                    f"'ffmpeg' is not installed or is not on PATH. {FFMPEG_INSTALL_HINT}"
+                )
+            raise DownloadFailure(
+                candidate.source,
+                error_code,
+                error_message,
+            ) from exc
+        except OSError as exc:
+            raise DownloadFailure(
+                candidate.source, "download_io_error", str(exc)
+            ) from exc
         if result:
-            raise DownloadFailure(candidate.source, "yt_dlp_error", "yt-dlp returned an error.")
+            raise DownloadFailure(
+                candidate.source,
+                "technical_error",
+                "yt-dlp returned an error code.",
+            )
 
-        downloaded_files = [
+        try:
+            downloaded_files = [
+                path
+                for path in output_dir.iterdir()
+                if path.is_file() and path.name.startswith(f"{file_stem}.")
+            ]
+        except OSError as exc:
+            raise DownloadFailure(
+                candidate.source, "download_io_error", str(exc)
+            ) from exc
+        expected_suffix = (
+            f".{download_options.output_format.value}"
+            if download_options.mode is MediaMode.VIDEO
+            and isinstance(download_options.output_format, VideoContainer)
+            else None
+        )
+        matching_files = [
             path
-            for path in output_dir.iterdir()
-            if path.is_file() and path.name.startswith(f"{file_stem}.")
-        ]
+            for path in downloaded_files
+            if path.suffix.lower() == expected_suffix
+        ] if expected_suffix else []
         audio_files = [
             path
             for path in downloaded_files
             if path.suffix.lower() in HttpDownloader.audio_extensions
         ]
-        if not audio_files:
+        if expected_suffix and not matching_files:
+            raise DownloadFailure(
+                candidate.source,
+                "format_unavailable",
+                f"yt-dlp did not produce the requested {expected_suffix[1:].upper()} container.",
+            )
+        if download_options.mode is MediaMode.AUDIO and not audio_files:
             raise DownloadFailure(
                 candidate.source, "missing_output_file", "yt-dlp reported success but no audio file exists."
             )
-        return audio_files[0]
+        return (matching_files or audio_files)[0]

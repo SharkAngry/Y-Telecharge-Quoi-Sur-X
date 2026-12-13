@@ -11,13 +11,15 @@ from unittest.mock import patch
 import main
 from downloaders import DownloadFailure
 from models import (
+    AuthorizationBasis,
     Candidate,
+    DownloadOptions,
     DownloadPermission,
     PermissionState,
     TrackRequest,
     TrackStatus,
 )
-from orchestrator import make_file_stem, run_batch
+from orchestrator import make_file_stem, report_dict, run_batch
 from orchestrator import match_scores
 from sources.base import SourceError
 
@@ -59,6 +61,68 @@ class StaticConnector:
 
 
 class MainTests(unittest.TestCase):
+    def test_video_mode_downloads_authorized_youtube_result(self):
+        youtube_candidate = candidate(
+            source="youtube",
+            permission=PermissionState.UNKNOWN,
+            download_url=None,
+        )
+        youtube_candidate.source_id = "video-id"
+        youtube_candidate.page_url = "https://www.youtube.com/watch?v=video-id"
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            track_list = Path(temporary_directory) / "tracks.txt"
+            output_dir = Path(temporary_directory) / "music"
+            track_list.write_text("Artist\tSong\n", encoding="utf-8")
+
+            class FakeYtDlpDownloader:
+                def download(
+                    self, selected, staging_dir, file_stem, download_options
+                ):
+                    path = staging_dir / f"{file_stem}.mp4"
+                    path.write_bytes(b"video bytes")
+                    return path
+
+            with patch(
+                "application.default_connectors",
+                return_value=[StaticConnector("youtube", [youtube_candidate])],
+            ):
+                with patch(
+                    "orchestrator.YtDlpDownloader",
+                    FakeYtDlpDownloader,
+                ):
+                    with patch.object(
+                        sys,
+                        "argv",
+                        [
+                            "main.py",
+                            str(track_list),
+                            "--output",
+                            str(output_dir),
+                            "--mode",
+                            "video",
+                            "--authorize-youtube",
+                            "video-id",
+                        ],
+                    ):
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            with contextlib.redirect_stderr(io.StringIO()):
+                                exit_code = main.main()
+
+            report = json.loads(
+                (output_dir / "results.json").read_text(encoding="utf-8")
+            )
+
+        self.assertEqual(exit_code, main.EXIT_OK)
+        self.assertEqual(report["tracks"][0]["status"], TrackStatus.DOWNLOADED.value)
+        self.assertEqual(report["tracks"][0]["download_options"]["mode"], "video")
+        self.assertEqual(report["tracks"][0]["download_options"]["output_format"], "mp4")
+        self.assertEqual(report["tracks"][0]["selected_candidate"]["source"], "youtube")
+        self.assertEqual(
+            report["tracks"][0]["selected_candidate"]["permission"]["state"],
+            "unknown",
+        )
+        self.assertEqual(Path(report["tracks"][0]["downloaded_path"]).suffix, ".mp4")
+
     def test_reads_tab_separated_track_list_and_reports_malformed_lines(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             path = Path(temporary_directory) / "tracks.txt"
@@ -89,7 +153,7 @@ class MainTests(unittest.TestCase):
             track_list.write_text("Artist\tSong\n", encoding="utf-8")
             connector = StaticConnector("youtube", [youtube_candidate])
 
-            with patch.object(main, "default_connectors", return_value=[connector]):
+            with patch("application.default_connectors", return_value=[connector]):
                 with patch.object(
                     sys,
                     "argv",
@@ -106,6 +170,202 @@ class MainTests(unittest.TestCase):
                 report["tracks"][0]["candidates"][0]["permission"]["state"],
                 "unknown",
             )
+
+    def test_video_weak_youtube_match_returns_no_compatible_source(self):
+        youtube_candidate = candidate(
+            source="youtube",
+            title="Unrelated video",
+            artist="Someone else",
+            permission=PermissionState.UNKNOWN,
+            download_url=None,
+        )
+        archive_candidate = candidate(source="archive")
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            track_list = Path(temporary_directory) / "tracks.txt"
+            output_dir = Path(temporary_directory) / "music"
+            track_list.write_text("Artist\tSong\n", encoding="utf-8")
+            connectors = [
+                StaticConnector("youtube", [youtube_candidate]),
+                StaticConnector("archive", [archive_candidate]),
+            ]
+
+            with patch("application.default_connectors", return_value=connectors):
+                with patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "main.py",
+                        str(track_list),
+                        "--output",
+                        str(output_dir),
+                        "--mode",
+                        "video",
+                    ],
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            exit_code = main.main()
+
+            report = json.loads((output_dir / "results.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(exit_code, main.EXIT_NO_COMPATIBLE_SOURCE)
+        self.assertEqual(
+            report["tracks"][0]["status"],
+            TrackStatus.NO_COMPATIBLE_SOURCE.value,
+        )
+
+    def test_video_confident_youtube_match_without_authorization_returns_code_three(self):
+        youtube_candidate = candidate(
+            source="youtube",
+            permission=PermissionState.UNKNOWN,
+            download_url=None,
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            track_list = Path(temporary_directory) / "tracks.txt"
+            output_dir = Path(temporary_directory) / "music"
+            track_list.write_text("Artist\tSong\n", encoding="utf-8")
+
+            with patch(
+                "application.default_connectors",
+                return_value=[StaticConnector("youtube", [youtube_candidate])],
+            ):
+                with patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "main.py",
+                        str(track_list),
+                        "--output",
+                        str(output_dir),
+                        "--mode",
+                        "video",
+                    ],
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            exit_code = main.main()
+
+            report = json.loads((output_dir / "results.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(exit_code, main.EXIT_NO_AUTHORIZED_SOURCE)
+        self.assertEqual(
+            report["tracks"][0]["status"],
+            TrackStatus.NO_AUTHORIZED_SOURCE.value,
+        )
+
+    def test_malformed_input_takes_priority_over_unmatched_tracks(self):
+        youtube_candidate = candidate(
+            source="youtube",
+            permission=PermissionState.UNKNOWN,
+            download_url=None,
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            track_list = Path(temporary_directory) / "tracks.txt"
+            output_dir = Path(temporary_directory) / "music"
+            track_list.write_text("Artist\tSong\nmalformed line\n", encoding="utf-8")
+
+            with patch(
+                "application.default_connectors",
+                return_value=[StaticConnector("youtube", [youtube_candidate])],
+            ):
+                with patch.object(
+                    sys,
+                    "argv",
+                    ["main.py", str(track_list), "--output", str(output_dir)],
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        with contextlib.redirect_stderr(io.StringIO()):
+                            exit_code = main.main()
+
+            report = json.loads((output_dir / "results.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(exit_code, main.EXIT_INVALID_INPUT)
+        self.assertEqual(report["input_errors"][0]["code"], "invalid_line")
+        self.assertEqual(
+            report["tracks"][0]["status"],
+            TrackStatus.NO_AUTHORIZED_SOURCE.value,
+        )
+
+    def test_download_failure_takes_priority_over_malformed_input(self):
+        archive_candidate = candidate(source="archive")
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            track_list = Path(temporary_directory) / "tracks.txt"
+            output_dir = Path(temporary_directory) / "music"
+            track_list.write_text("Artist\tSong\nmalformed line\n", encoding="utf-8")
+
+            class FailingDownloader:
+                def download(
+                    self, selected, staging_dir, file_stem, download_options
+                ):
+                    raise DownloadFailure("archive", "http_error", "offline")
+
+            with patch(
+                "application.default_connectors",
+                return_value=[StaticConnector("archive", [archive_candidate])],
+            ):
+                with patch("orchestrator.HttpDownloader", FailingDownloader):
+                    with patch.object(
+                        sys,
+                        "argv",
+                        ["main.py", str(track_list), "--output", str(output_dir)],
+                    ):
+                        with contextlib.redirect_stdout(io.StringIO()):
+                            with contextlib.redirect_stderr(io.StringIO()):
+                                exit_code = main.main()
+
+            report = json.loads((output_dir / "results.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(exit_code, main.EXIT_PARTIAL_FAILURE)
+        self.assertEqual(report["input_errors"][0]["code"], "invalid_line")
+        self.assertEqual(
+            report["tracks"][0]["status"],
+            TrackStatus.DOWNLOAD_ERROR.value,
+        )
+
+    def test_unmatched_youtube_authorization_is_warned_and_reported(self):
+        youtube_candidate = candidate(
+            source="youtube",
+            title="Artist - Song",
+            artist=None,
+            permission=PermissionState.UNKNOWN,
+            download_url=None,
+        )
+        youtube_candidate.source_id = "actual-video-id"
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            track_list = Path(temporary_directory) / "tracks.txt"
+            output_dir = Path(temporary_directory) / "music"
+            track_list.write_text("Artist\tSong\n", encoding="utf-8")
+            stderr = io.StringIO()
+
+            with patch(
+                "application.default_connectors",
+                return_value=[StaticConnector("youtube", [youtube_candidate])],
+            ):
+                with patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "main.py",
+                        str(track_list),
+                        "--output",
+                        str(output_dir),
+                        "--authorize-youtube",
+                        "typo-video-id",
+                    ],
+                ):
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        with contextlib.redirect_stderr(stderr):
+                            exit_code = main.main()
+
+            report = json.loads((output_dir / "results.json").read_text(encoding="utf-8"))
+
+        self.assertEqual(exit_code, main.EXIT_NO_AUTHORIZED_SOURCE)
+        self.assertEqual(
+            report["authorization_warnings"][0]["code"],
+            "youtube_authorization_target_not_found",
+        )
+        self.assertIn("typo-video-id", stderr.getvalue())
+        self.assertIsNone(youtube_candidate.download_authorization)
 
     def test_incomplete_search_is_reported_as_partial_failure(self):
         unknown_candidate = candidate(
@@ -125,7 +385,7 @@ class MainTests(unittest.TestCase):
                 ),
             ]
 
-            with patch.object(main, "default_connectors", return_value=connectors):
+            with patch("application.default_connectors", return_value=connectors):
                 with patch.object(
                     sys,
                     "argv",
@@ -153,10 +413,14 @@ class MainTests(unittest.TestCase):
             ]
 
             class FakeDownloader:
-                def download(self, selected, output_dir, file_stem):
-                    return output_dir / f"{file_stem}.mp3"
+                def download(
+                    self, selected, output_dir, file_stem, download_options=None
+                ):
+                    path = output_dir / f"{file_stem}.mp3"
+                    path.write_bytes(b"audio bytes")
+                    return path
 
-            with patch.object(main, "default_connectors", return_value=connectors):
+            with patch("application.default_connectors", return_value=connectors):
                 with patch(
                     "orchestrator.HttpDownloader",
                     FakeDownloader,
@@ -177,26 +441,30 @@ class MainTests(unittest.TestCase):
                 "network_error",
             )
 
-    def test_missing_optional_youtube_key_does_not_block_other_sources(self):
+    def test_missing_optional_jamendo_credentials_do_not_block_other_sources(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             track_list = Path(temporary_directory) / "tracks.txt"
             output_dir = Path(temporary_directory) / "music"
             track_list.write_text("Artist\tSong\n", encoding="utf-8")
             connectors = [
                 StaticConnector(
-                    "youtube",
+                    "jamendo",
                     error=SourceError(
-                        "youtube", "missing_credentials", "YOUTUBE_API_KEY is not set"
+                        "jamendo", "missing_credentials", "JAMENDO_CLIENT_ID is not set"
                     ),
                 ),
-                StaticConnector("jamendo", [candidate()]),
+                StaticConnector("archive", [candidate(source="archive")]),
             ]
 
             class FakeDownloader:
-                def download(self, selected, output_dir, file_stem):
-                    return output_dir / f"{file_stem}.mp3"
+                def download(
+                    self, selected, output_dir, file_stem, download_options=None
+                ):
+                    path = output_dir / f"{file_stem}.mp3"
+                    path.write_bytes(b"audio bytes")
+                    return path
 
-            with patch.object(main, "default_connectors", return_value=connectors):
+            with patch("application.default_connectors", return_value=connectors):
                 with patch("orchestrator.HttpDownloader", FakeDownloader):
                     with patch.object(
                         sys,
@@ -223,12 +491,15 @@ class MainTests(unittest.TestCase):
             track_list.write_text("Artist\tSong\n", encoding="utf-8")
 
             class FakeDownloader:
-                def download(self, selected, output_dir, file_stem):
-                    return output_dir / f"{file_stem}.mp3"
+                def download(
+                    self, selected, output_dir, file_stem, download_options=None
+                ):
+                    path = output_dir / f"{file_stem}.mp3"
+                    path.write_bytes(b"audio bytes")
+                    return path
 
-            with patch.object(
-                main,
-                "default_connectors",
+            with patch(
+                "application.default_connectors",
                 return_value=[
                     StaticConnector("youtube", [youtube_candidate]),
                     StaticConnector("jamendo", [jamendo_candidate]),
@@ -255,6 +526,154 @@ class MainTests(unittest.TestCase):
 
 
 class OrchestratorTests(unittest.TestCase):
+    def test_youtube_attestation_authorizes_exact_id_without_changing_source_permission(self):
+        track = TrackRequest("Artist", "Song", 1)
+        match = candidate(
+            source="youtube",
+            permission=PermissionState.UNKNOWN,
+            download_url=None,
+        )
+        match.source_id = "video-id"
+        match.page_url = "https://www.youtube.com/watch?v=video-id"
+
+        class FakeYtDlpDownloader:
+            def download(self, selected, output_dir, file_stem, download_options):
+                path = output_dir / f"{file_stem}.webm"
+                path.write_bytes(b"audio bytes")
+                return path
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("orchestrator.YtDlpDownloader", FakeYtDlpDownloader):
+                outcomes = run_batch(
+                    [track],
+                    [StaticConnector("youtube", [match])],
+                    Path(temporary_directory),
+                    authorized_youtube_ids={"video-id"},
+                )
+
+        self.assertEqual(outcomes[0].status, TrackStatus.DOWNLOADED)
+        self.assertEqual(match.permission.state, PermissionState.UNKNOWN)
+        self.assertEqual(
+            match.download_authorization.basis,
+            AuthorizationBasis.USER_ATTESTATION,
+        )
+        candidate_report = report_dict(outcomes, [])["tracks"][0]["candidates"][0]
+        self.assertEqual(candidate_report["permission"]["state"], "unknown")
+        self.assertEqual(
+            candidate_report["download_authorization"]["basis"],
+            "user_attestation",
+        )
+
+    def test_user_attestation_does_not_override_explicit_denial(self):
+        track = TrackRequest("Artist", "Song", 1)
+        match = candidate(
+            source="youtube",
+            permission=PermissionState.DENIED,
+            download_url=None,
+        )
+        match.source_id = "video-id"
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("orchestrator.YtDlpDownloader") as ytdlp_downloader:
+                outcomes = run_batch(
+                    [track],
+                    [StaticConnector("youtube", [match])],
+                    Path(temporary_directory),
+                    authorized_youtube_ids={"video-id"},
+                )
+
+        self.assertEqual(outcomes[0].status, TrackStatus.NO_AUTHORIZED_SOURCE)
+        self.assertIsNone(match.download_authorization)
+        ytdlp_downloader.assert_not_called()
+
+    def test_video_mode_does_not_use_non_youtube_downloaders(self):
+        track = TrackRequest("Artist", "Song", 1)
+        match = candidate(source="archive")
+        options = DownloadOptions.from_values("video")
+
+        class NeverDownloader:
+            def download(self, *args, **kwargs):
+                raise AssertionError("video mode must not use the HTTP audio downloader")
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("orchestrator.HttpDownloader", NeverDownloader):
+                outcomes = run_batch(
+                    [track],
+                    [StaticConnector("archive", [match])],
+                    Path(temporary_directory),
+                    options,
+                )
+
+        self.assertEqual(outcomes[0].status, TrackStatus.NO_COMPATIBLE_SOURCE)
+        self.assertIs(outcomes[0].candidates[0], match)
+        self.assertEqual(outcomes[0].download_options.output_format.value, "mp4")
+        self.assertEqual(match.permission.state, PermissionState.ALLOWED)
+
+    def test_explicit_audio_format_is_passed_through_ytdlp_and_media_processing(self):
+        track = TrackRequest("Artist", "Song", 1)
+        match = candidate(source="youtube")
+        options = DownloadOptions.from_values("audio", "mp3")
+        received_options = []
+
+        class FakeYtDlpDownloader:
+            def download(
+                self, selected, output_dir, file_stem, download_options
+            ):
+                received_options.append(download_options)
+                path = output_dir / f"{file_stem}.webm"
+                path.write_bytes(b"audio bytes")
+                return path
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch(
+                "orchestrator.YtDlpDownloader",
+                FakeYtDlpDownloader,
+            ):
+                with patch(
+                    "orchestrator.MediaProcessor.process",
+                    return_value=Path(temporary_directory) / "song.mp3",
+                ) as process_media:
+                    outcomes = run_batch(
+                        [track],
+                        [StaticConnector("youtube", [match])],
+                        Path(temporary_directory),
+                        options,
+                        authorized_youtube_ids={"123"},
+                    )
+
+        self.assertEqual(outcomes[0].status, TrackStatus.DOWNLOADED)
+        self.assertEqual(received_options, [options])
+        self.assertEqual(process_media.call_args.args[3], options)
+
+    def test_audio_options_reach_downloader_and_are_written_to_report(self):
+        track = TrackRequest("Artist", "Song", 1)
+        match = candidate(source="archive")
+        options = DownloadOptions.from_values("audio", "mp3")
+        received_options = []
+
+        class CapturingDownloader:
+            def download(self, selected, output_dir, file_stem, download_options):
+                received_options.append(download_options)
+                path = output_dir / f"{file_stem}.mp3"
+                path.write_bytes(b"audio bytes")
+                return path
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("orchestrator.HttpDownloader", CapturingDownloader):
+                outcomes = run_batch(
+                    [track],
+                    [StaticConnector("archive", [match])],
+                    Path(temporary_directory),
+                    options,
+                )
+
+        self.assertEqual(received_options, [options])
+        self.assertEqual(outcomes[0].status, TrackStatus.DOWNLOADED)
+        self.assertEqual(
+            report_dict(outcomes, [])["tracks"][0]["download_options"],
+            {"mode": "audio", "output_format": "mp3"},
+        )
+
     def test_authorized_candidate_wins_over_better_unavailable_result(self):
         unavailable = candidate(
             source="youtube",
@@ -267,9 +686,11 @@ class OrchestratorTests(unittest.TestCase):
         request = TrackRequest("Artist", "Song", 1)
 
         class FakeDownloader:
-            def download(self, selected, output_dir, file_stem):
+            def download(self, selected, output_dir, file_stem, download_options=None):
                 self.selected = selected
-                return output_dir / f"{file_stem}.mp3"
+                path = output_dir / f"{file_stem}.mp3"
+                path.write_bytes(b"audio bytes")
+                return path
 
         with tempfile.TemporaryDirectory() as temporary_directory:
             with patch("orchestrator.HttpDownloader", FakeDownloader):
@@ -292,10 +713,12 @@ class OrchestratorTests(unittest.TestCase):
         request = TrackRequest("Artist", "Song", 1)
 
         class FallbackDownloader:
-            def download(self, selected, output_dir, file_stem):
+            def download(self, selected, output_dir, file_stem, download_options=None):
                 if selected.source == "jamendo":
                     raise DownloadFailure("jamendo", "http_error", "download denied")
-                return output_dir / f"{file_stem}.mp3"
+                path = output_dir / f"{file_stem}.mp3"
+                path.write_bytes(b"audio bytes")
+                return path
 
         with tempfile.TemporaryDirectory() as temporary_directory:
             with patch("orchestrator.HttpDownloader", FallbackDownloader):
@@ -311,6 +734,140 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(outcomes[0].status, TrackStatus.DOWNLOADED)
         self.assertEqual(outcomes[0].selected_candidate.source, "archive")
         self.assertEqual(outcomes[0].failures[0].code, "http_error")
+
+    def test_unexpected_yt_dlp_io_error_falls_back_to_next_authorized_candidate(self):
+        youtube = candidate(
+            source="youtube",
+            permission=PermissionState.UNKNOWN,
+            download_url=None,
+        )
+        youtube.source_id = "video-id"
+        youtube.page_url = "https://www.youtube.com/watch?v=video-id"
+        archive = candidate(source="archive", title="Song", artist="Artist")
+        request = TrackRequest("Artist", "Song", 1)
+
+        class FakeDownloadError(Exception):
+            pass
+
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def download(self, urls):
+                raise OSError("temporary storage failure")
+
+        class FakeHttpDownloader:
+            def download(self, selected, output_dir, file_stem, download_options):
+                path = output_dir / f"{file_stem}.mp3"
+                path.write_bytes(b"audio bytes")
+                return path
+
+        fake_ytdlp = types.SimpleNamespace(
+            YoutubeDL=FakeYoutubeDL,
+            utils=types.SimpleNamespace(DownloadError=FakeDownloadError),
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("downloaders.load_yt_dlp", return_value=fake_ytdlp):
+                with patch("orchestrator.HttpDownloader", FakeHttpDownloader):
+                    outcomes = run_batch(
+                        [request],
+                        [
+                            StaticConnector("youtube", [youtube]),
+                            StaticConnector("archive", [archive]),
+                        ],
+                        Path(temporary_directory),
+                        authorized_youtube_ids={"video-id"},
+                    )
+
+        self.assertEqual(outcomes[0].status, TrackStatus.DOWNLOADED)
+        self.assertEqual(outcomes[0].selected_candidate.source, "archive")
+        self.assertEqual(outcomes[0].failures[0].code, "download_io_error")
+
+    def test_programming_error_from_downloader_is_not_converted_to_candidate_failure(self):
+        youtube = candidate(
+            source="youtube",
+            permission=PermissionState.UNKNOWN,
+            download_url=None,
+        )
+        youtube.source_id = "video-id"
+        youtube.page_url = "https://www.youtube.com/watch?v=video-id"
+
+        class FakeDownloadError(Exception):
+            pass
+
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def download(self, urls):
+                raise TypeError("programming error")
+
+        fake_ytdlp = types.SimpleNamespace(
+            YoutubeDL=FakeYoutubeDL,
+            utils=types.SimpleNamespace(DownloadError=FakeDownloadError),
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("downloaders.load_yt_dlp", return_value=fake_ytdlp):
+                with self.assertRaisesRegex(TypeError, "programming error"):
+                    run_batch(
+                        [TrackRequest("Artist", "Song", 1)],
+                        [StaticConnector("youtube", [youtube])],
+                        Path(temporary_directory),
+                        authorized_youtube_ids={"video-id"},
+                    )
+
+    def test_media_processing_failure_falls_back_to_another_authorized_source(self):
+        primary = candidate(source="jamendo", title="Song", artist="Artist")
+        fallback = candidate(source="archive", title="Song", artist="Artist")
+        request = TrackRequest("Artist", "Song", 1)
+
+        class FakeDownloader:
+            def download(self, selected, output_dir, file_stem, download_options=None):
+                path = output_dir / f"{file_stem}.mp3"
+                path.write_bytes(b"audio bytes")
+                return path
+
+        class FallbackProcessor:
+            calls = 0
+
+            def process(self, source_path, output_dir, file_stem, download_options):
+                FallbackProcessor.calls += 1
+                if FallbackProcessor.calls == 1:
+                    raise DownloadFailure(
+                        "media", "missing_dependency", "FFmpeg is missing"
+                    )
+                output_path = output_dir / f"{file_stem}.flac"
+                output_path.write_bytes(b"converted audio")
+                return output_path
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("orchestrator.HttpDownloader", FakeDownloader):
+                with patch("orchestrator.MediaProcessor", FallbackProcessor):
+                    outcomes = run_batch(
+                        [request],
+                        [
+                            StaticConnector("jamendo", [primary]),
+                            StaticConnector("archive", [fallback]),
+                        ],
+                        Path(temporary_directory),
+                        DownloadOptions.from_values("audio", "flac"),
+                    )
+
+        self.assertEqual(outcomes[0].status, TrackStatus.DOWNLOADED)
+        self.assertEqual(outcomes[0].selected_candidate.source, "archive")
+        self.assertEqual(outcomes[0].failures[0].code, "missing_dependency")
 
     def test_source_error_does_not_stop_other_connectors_or_tracks(self):
         requests = [
@@ -333,8 +890,10 @@ class OrchestratorTests(unittest.TestCase):
                 return [candidate(title=request.title)]
 
         class FakeDownloader:
-            def download(self, selected, output_dir, file_stem):
-                return output_dir / f"{file_stem}.mp3"
+            def download(self, selected, output_dir, file_stem, download_options=None):
+                path = output_dir / f"{file_stem}.mp3"
+                path.write_bytes(b"audio bytes")
+                return path
 
         with tempfile.TemporaryDirectory() as temporary_directory:
             with patch("orchestrator.HttpDownloader", FakeDownloader):

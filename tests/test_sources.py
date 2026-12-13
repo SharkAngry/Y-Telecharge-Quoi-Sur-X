@@ -1,14 +1,19 @@
 import io
 from email.message import Message
+from http.client import IncompleteRead
 from pathlib import Path
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
 from downloaders import DownloadFailure, HttpDownloader, YtDlpDownloader
 from license_policy import identify_license
 from models import (
+    AuthorizationBasis,
     Candidate,
+    DownloadAuthorization,
+    DownloadOptions,
     DownloadPermission,
     PermissionState,
     TrackRequest,
@@ -16,8 +21,9 @@ from models import (
 from sources.internet_archive import InternetArchiveConnector
 from sources.jamendo import JamendoConnector
 from sources.openverse import OpenverseConnector
-from sources.youtube_api import YouTubeApiConnector
+from sources.youtube_ytdlp import YouTubeYtDlpConnector
 from sources.base import SourceError
+from yt_dlp_support import YtDlpUnavailable
 
 
 def sample_candidate(permission=PermissionState.ALLOWED):
@@ -190,32 +196,81 @@ class ConnectorTests(unittest.TestCase):
             "https://creativecommons.org/licenses/by/4.0/",
         )
 
-    @patch("sources.youtube_api.get_json")
-    def test_youtube_candidate_is_retained_but_not_authorized_for_download(
-        self, get_json
-    ):
-        get_json.return_value = {
-            "items": [
-                {
-                    "id": {"videoId": "video-id"},
-                    "snippet": {
-                        "title": "Artist - Song",
-                        "channelTitle": "Artist",
-                    },
+    def test_youtube_ytdlp_search_retains_metadata_without_granting_permission(self):
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                self.options = options
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def extract_info(self, query, download):
+                self.query = query
+                self.download = download
+                return {
+                    "entries": [
+                        {
+                            "id": "video-id",
+                            "title": "Artist - Song",
+                            "channel": "Artist",
+                            "duration": 215,
+                        }
+                    ]
                 }
-            ]
-        }
 
-        result = YouTubeApiConnector("test-key").search(self.request)[0]
+        fake_ytdlp = types.SimpleNamespace(
+            YoutubeDL=FakeYoutubeDL,
+            utils=types.SimpleNamespace(DownloadError=RuntimeError),
+        )
+        with patch("sources.youtube_ytdlp.load_yt_dlp", return_value=fake_ytdlp):
+            result = YouTubeYtDlpConnector().search(self.request)[0]
 
+        self.assertEqual(result.source_id, "video-id")
+        self.assertEqual(result.title, "Artist - Song")
+        self.assertEqual(result.creator, "Artist")
+        self.assertEqual(result.duration_seconds, 215)
         self.assertEqual(result.permission.state, PermissionState.UNKNOWN)
         self.assertIsNone(result.download_url)
 
-    def test_youtube_source_is_optional_when_api_key_is_missing(self):
-        with self.assertRaises(SourceError) as raised:
-            YouTubeApiConnector(None).search(self.request)
+    def test_youtube_ytdlp_search_classifies_access_restrictions(self):
+        class FakeDownloadError(Exception):
+            pass
 
-        self.assertEqual(raised.exception.code, "missing_credentials")
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def extract_info(self, query, download):
+                raise FakeDownloadError("Sign in to confirm your age")
+
+        fake_ytdlp = types.SimpleNamespace(
+            YoutubeDL=FakeYoutubeDL,
+            utils=types.SimpleNamespace(DownloadError=FakeDownloadError),
+        )
+        with patch("sources.youtube_ytdlp.load_yt_dlp", return_value=fake_ytdlp):
+            with self.assertRaises(SourceError) as raised:
+                YouTubeYtDlpConnector().search(self.request)
+
+        self.assertEqual(raised.exception.code, "access_restricted")
+
+    def test_youtube_ytdlp_search_reports_missing_dependency(self):
+        with patch(
+            "sources.youtube_ytdlp.load_yt_dlp",
+            side_effect=YtDlpUnavailable(),
+        ):
+            with self.assertRaises(SourceError) as raised:
+                YouTubeYtDlpConnector().search(self.request)
+
+        self.assertEqual(raised.exception.code, "missing_dependency")
 
 
 class DownloaderTests(unittest.TestCase):
@@ -246,6 +301,102 @@ class DownloaderTests(unittest.TestCase):
             self.assertEqual(path.suffix, ".mp3")
             self.assertEqual(path.read_bytes(), b"audio bytes")
 
+    def test_http_downloader_structures_incomplete_response(self):
+        class FakeResponse:
+            def __init__(self):
+                self.headers = Message()
+                self.headers["Content-Type"] = "audio/mpeg"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def read(self, size=-1):
+                raise IncompleteRead(b"partial", 100)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("downloaders._safe_open", return_value=FakeResponse()):
+                with self.assertRaises(DownloadFailure) as raised:
+                    HttpDownloader().download(
+                        sample_candidate(),
+                        Path(temporary_directory),
+                        "song",
+                    )
+
+            self.assertEqual(raised.exception.code, "download_error")
+            self.assertEqual(list(Path(temporary_directory).iterdir()), [])
+
+    def test_http_downloader_accepts_requested_native_audio_format(self):
+        class FakeResponse:
+            def __init__(self):
+                self.headers = Message()
+                self.headers["Content-Type"] = "audio/mpeg"
+                self.payload = io.BytesIO(b"audio bytes")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def read(self, size=-1):
+                return self.payload.read(size)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("downloaders._safe_open", return_value=FakeResponse()):
+                path = HttpDownloader().download(
+                    sample_candidate(),
+                    Path(temporary_directory),
+                    "song",
+                    DownloadOptions.from_values("audio", "mp3"),
+                )
+
+            self.assertEqual(path.suffix, ".mp3")
+            self.assertEqual(path.read_bytes(), b"audio bytes")
+
+    def test_http_downloader_keeps_native_file_for_later_conversion(self):
+        class FakeResponse:
+            def __init__(self):
+                self.headers = Message()
+                self.headers["Content-Type"] = "audio/mpeg"
+                self.payload = io.BytesIO(b"audio bytes")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def read(self, size=-1):
+                return self.payload.read(size)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("downloaders._safe_open", return_value=FakeResponse()):
+                path = HttpDownloader().download(
+                    sample_candidate(),
+                    Path(temporary_directory),
+                    "song",
+                    DownloadOptions.from_values("audio", "flac"),
+                )
+
+            self.assertEqual(path.suffix, ".mp3")
+            self.assertEqual(path.read_bytes(), b"audio bytes")
+
+    def test_http_downloader_refuses_video_mode(self):
+        with patch("downloaders._safe_open") as safe_open:
+            with self.assertRaises(DownloadFailure) as raised:
+                HttpDownloader().download(
+                    sample_candidate(),
+                    Path("."),
+                    "song",
+                    DownloadOptions.from_values("video"),
+                )
+
+        self.assertEqual(raised.exception.code, "unsupported_media_mode")
+        safe_open.assert_not_called()
+
     def test_http_downloader_rejects_local_network_urls(self):
         private_candidate = sample_candidate()
         private_candidate.download_url = "https://127.0.0.1/song.mp3"
@@ -269,6 +420,213 @@ class DownloaderTests(unittest.TestCase):
             )
 
         self.assertEqual(raised.exception.code, "download_not_authorized")
+
+    def test_yt_dlp_rejects_mismatched_video_id_before_import(self):
+        candidate = sample_candidate()
+        candidate.source = "youtube"
+        candidate.source_id = "authorized-id"
+        candidate.page_url = "https://www.youtube.com/watch?v=other-id"
+
+        with patch("downloaders.load_yt_dlp") as load_yt_dlp:
+            with self.assertRaises(DownloadFailure) as raised:
+                YtDlpDownloader().download(candidate, Path("."), "song")
+
+        self.assertEqual(raised.exception.code, "video_id_mismatch")
+        load_yt_dlp.assert_not_called()
+
+    def test_yt_dlp_rejects_invalid_watch_url_before_import(self):
+        candidate = sample_candidate()
+        candidate.source = "youtube"
+        candidate.source_id = "video-id"
+        candidate.page_url = "https://www.youtube.com/shorts/video-id"
+
+        with patch("downloaders.load_yt_dlp") as load_yt_dlp:
+            with self.assertRaises(DownloadFailure) as raised:
+                YtDlpDownloader().download(candidate, Path("."), "song")
+
+        self.assertEqual(raised.exception.code, "invalid_video_url")
+        load_yt_dlp.assert_not_called()
+
+    def test_yt_dlp_uses_page_url_after_explicit_user_attestation(self):
+        candidate = sample_candidate(PermissionState.UNKNOWN)
+        candidate.source = "youtube"
+        candidate.source_id = "video-id"
+        candidate.page_url = "https://www.youtube.com/watch?v=video-id"
+        candidate.download_url = None
+        candidate.download_authorization = DownloadAuthorization(
+            basis=AuthorizationBasis.USER_ATTESTATION
+        )
+        downloaded_urls = []
+
+        class FakeDownloadError(Exception):
+            pass
+
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                self.options = options
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def download(self, urls):
+                downloaded_urls.extend(urls)
+                output_path = Path(
+                    self.options["outtmpl"].replace("%(ext)s", "webm")
+                )
+                output_path.write_bytes(b"audio bytes")
+                return 0
+
+        fake_ytdlp = types.SimpleNamespace(
+            YoutubeDL=FakeYoutubeDL,
+            utils=types.SimpleNamespace(DownloadError=FakeDownloadError),
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("downloaders.load_yt_dlp", return_value=fake_ytdlp):
+                path = YtDlpDownloader().download(
+                    candidate,
+                    Path(temporary_directory),
+                    "song",
+                )
+
+        self.assertEqual(downloaded_urls, [candidate.page_url])
+        self.assertEqual(path.suffix, ".webm")
+        self.assertEqual(candidate.permission.state, PermissionState.UNKNOWN)
+
+    def test_yt_dlp_video_uses_requested_container_and_ffmpeg_merging_when_available(self):
+        candidate = sample_candidate()
+        candidate.source = "youtube"
+        candidate.source_id = "video-id"
+        candidate.page_url = "https://www.youtube.com/watch?v=video-id"
+        captured_options = {}
+
+        class FakeDownloadError(Exception):
+            pass
+
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                self.options = options
+                captured_options.update(options)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def download(self, urls):
+                output_path = Path(
+                    self.options["outtmpl"].replace("%(ext)s", "mp4")
+                )
+                output_path.write_bytes(b"video bytes")
+                return 0
+
+        fake_ytdlp = types.SimpleNamespace(
+            YoutubeDL=FakeYoutubeDL,
+            utils=types.SimpleNamespace(DownloadError=FakeDownloadError),
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("downloaders.load_yt_dlp", return_value=fake_ytdlp):
+                with patch("downloaders.find_ffmpeg", return_value="/usr/bin/ffmpeg"):
+                    path = YtDlpDownloader().download(
+                        candidate,
+                        Path(temporary_directory),
+                        "song",
+                        DownloadOptions.from_values("video", "mp4"),
+                    )
+
+        self.assertEqual(path.suffix, ".mp4")
+        self.assertIn("bestvideo[ext=mp4]+bestaudio[ext=m4a]", captured_options["format"])
+        self.assertEqual(captured_options["merge_output_format"], "mp4")
+        self.assertEqual(captured_options["ffmpeg_location"], "/usr/bin/ffmpeg")
+
+    def test_yt_dlp_without_ffmpeg_uses_only_single_file_video_formats(self):
+        candidate = sample_candidate()
+        candidate.source = "youtube"
+        candidate.source_id = "video-id"
+        candidate.page_url = "https://www.youtube.com/watch?v=video-id"
+        captured_options = {}
+
+        class FakeDownloadError(Exception):
+            pass
+
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                self.options = options
+                captured_options.update(options)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def download(self, urls):
+                output_path = Path(
+                    self.options["outtmpl"].replace("%(ext)s", "webm")
+                )
+                output_path.write_bytes(b"video bytes")
+                return 0
+
+        fake_ytdlp = types.SimpleNamespace(
+            YoutubeDL=FakeYoutubeDL,
+            utils=types.SimpleNamespace(DownloadError=FakeDownloadError),
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("downloaders.load_yt_dlp", return_value=fake_ytdlp):
+                with patch("downloaders.find_ffmpeg", return_value=None):
+                    path = YtDlpDownloader().download(
+                        candidate,
+                        Path(temporary_directory),
+                        "song",
+                        DownloadOptions.from_values("video", "webm"),
+                    )
+
+        self.assertEqual(path.suffix, ".webm")
+        self.assertEqual(captured_options["format"], "best[ext=webm]")
+        self.assertNotIn("merge_output_format", captured_options)
+
+    def test_yt_dlp_reports_ffmpeg_requirement_when_only_separate_streams_are_available(self):
+        candidate = sample_candidate()
+        candidate.source = "youtube"
+        candidate.source_id = "video-id"
+        candidate.page_url = "https://www.youtube.com/watch?v=video-id"
+
+        class FakeDownloadError(Exception):
+            pass
+
+        class FakeYoutubeDL:
+            def __init__(self, options):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc_value, traceback):
+                return False
+
+            def download(self, urls):
+                raise FakeDownloadError("Requested format is not available")
+
+        fake_ytdlp = types.SimpleNamespace(
+            YoutubeDL=FakeYoutubeDL,
+            utils=types.SimpleNamespace(DownloadError=FakeDownloadError),
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("downloaders.load_yt_dlp", return_value=fake_ytdlp):
+                with patch("downloaders.find_ffmpeg", return_value=None):
+                    with self.assertRaises(DownloadFailure) as raised:
+                        YtDlpDownloader().download(
+                            candidate,
+                            Path(temporary_directory),
+                            "song",
+                            DownloadOptions.from_values("video", "mp4"),
+                        )
+
+        self.assertEqual(raised.exception.code, "ffmpeg_required")
+        self.assertIn("sudo apt install ffmpeg", str(raised.exception))
 
 
 if __name__ == "__main__":

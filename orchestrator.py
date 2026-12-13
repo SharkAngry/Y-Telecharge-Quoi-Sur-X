@@ -1,13 +1,19 @@
 import json
 import re
+import tempfile
 import unicodedata
 from dataclasses import asdict
 from difflib import SequenceMatcher
 from pathlib import Path
 
 from downloaders import DownloadFailure, HttpDownloader, YtDlpDownloader
+from media_processing import MediaProcessor
 from models import (
+    AuthorizationBasis,
     Candidate,
+    DownloadAuthorization,
+    DownloadOptions,
+    MediaMode,
     PermissionState,
     SourceFailure,
     TrackOutcome,
@@ -70,14 +76,18 @@ def run_batch(
     tracks: list[TrackRequest],
     connectors: list[SearchConnector],
     output_dir: Path,
+    download_options: DownloadOptions = DownloadOptions(),
+    authorized_youtube_ids: set[str] | None = None,
 ) -> list[TrackOutcome]:
+    authorized_youtube_ids = authorized_youtube_ids or set()
     outcomes = []
     for request in tracks:
-        outcome = TrackOutcome(request=request)
+        outcome = TrackOutcome(request=request, download_options=download_options)
         for connector in connectors:
             try:
                 candidates = connector.search(request)
                 for candidate in candidates:
+                    _apply_youtube_authorization(candidate, authorized_youtube_ids)
                     (
                         candidate.match_score,
                         candidate.title_match_score,
@@ -86,6 +96,7 @@ def run_batch(
                 outcome.candidates.extend(candidates)
             except SourceError as exc:
                 for candidate in exc.candidates:
+                    _apply_youtube_authorization(candidate, authorized_youtube_ids)
                     (
                         candidate.match_score,
                         candidate.title_match_score,
@@ -108,24 +119,42 @@ def run_batch(
             if candidate.match_score >= MIN_MATCH_SCORE
             and candidate.title_match_score >= 0.80
             and candidate.artist_match_score >= 0.60
-            and candidate.permission.state is PermissionState.ALLOWED
-            and candidate.download_url
+            and _has_download_authorization(candidate)
+            and (candidate.download_url or candidate.source == "youtube")
+            and (
+                download_options.mode is MediaMode.AUDIO
+                or candidate.source == "youtube"
+            )
         ]
 
         if confident_authorized:
             download_failures = []
             for selected in confident_authorized:
-                downloader = (
-                    YtDlpDownloader()
-                    if selected.source == "youtube"
-                    else HttpDownloader()
-                )
                 try:
-                    output_path = downloader.download(
-                        selected,
-                        output_dir,
-                        make_file_stem(request),
-                    )
+                    with tempfile.TemporaryDirectory(
+                        prefix=".download-", dir=output_dir
+                    ) as temporary_directory:
+                        staging_dir = Path(temporary_directory)
+                        if selected.source == "youtube":
+                            raw_path = YtDlpDownloader().download(
+                                selected,
+                                staging_dir,
+                                make_file_stem(request),
+                                download_options,
+                            )
+                        else:
+                            raw_path = HttpDownloader().download(
+                                selected,
+                                staging_dir,
+                                make_file_stem(request),
+                                download_options,
+                            )
+                        output_path = MediaProcessor().process(
+                            raw_path,
+                            output_dir,
+                            make_file_stem(request),
+                            download_options,
+                        )
                 except DownloadFailure as exc:
                     download_failures.append(
                         SourceFailure(exc.source, exc.code, str(exc))
@@ -140,6 +169,18 @@ def run_batch(
             outcome.failures.extend(download_failures)
             if outcome.status is not TrackStatus.DOWNLOADED:
                 outcome.status = TrackStatus.DOWNLOAD_ERROR
+        elif (
+            download_options.mode is MediaMode.VIDEO
+            and not any(
+                candidate.source == "youtube"
+                and candidate.match_score >= MIN_MATCH_SCORE
+                and candidate.title_match_score >= 0.80
+                and candidate.artist_match_score >= 0.60
+                for candidate in outcome.candidates
+            )
+            and not outcome.search_incomplete
+        ):
+            outcome.status = TrackStatus.NO_COMPATIBLE_SOURCE
         elif any(
             candidate.match_score >= MIN_MATCH_SCORE
             and candidate.title_match_score >= 0.80
@@ -192,10 +233,15 @@ def match_scores(request: TrackRequest, candidate: Candidate) -> tuple[float, fl
     return round(score, 4), round(title_score, 4), round(artist_score, 4)
 
 
-def report_dict(outcomes: list[TrackOutcome], input_errors: list[dict]) -> dict:
+def report_dict(
+    outcomes: list[TrackOutcome],
+    input_errors: list[dict],
+    authorization_warnings: list[dict] | None = None,
+) -> dict:
     return {
         "version": 1,
         "input_errors": input_errors,
+        "authorization_warnings": authorization_warnings or [],
         "tracks": [_outcome_dict(outcome) for outcome in outcomes],
     }
 
@@ -218,6 +264,14 @@ def make_file_stem(request: TrackRequest) -> str:
 def _outcome_dict(outcome: TrackOutcome) -> dict:
     return {
         "request": asdict(outcome.request),
+        "download_options": {
+            "mode": outcome.download_options.mode.value,
+            "output_format": (
+                outcome.download_options.output_format.value
+                if outcome.download_options.output_format
+                else None
+            ),
+        },
         "status": outcome.status.value,
         "search_incomplete": outcome.search_incomplete,
         "downloaded_path": outcome.downloaded_path,
@@ -252,6 +306,14 @@ def _candidate_dict(candidate: Candidate) -> dict:
             "license_url": candidate.permission.license_url,
             "evidence_url": candidate.permission.evidence_url,
         },
+        "download_authorization": (
+            {
+                "basis": candidate.download_authorization.basis.value,
+                "evidence_url": candidate.download_authorization.evidence_url,
+            }
+            if candidate.download_authorization
+            else None
+        ),
     }
 
 
@@ -295,3 +357,28 @@ def _safe_filename_component(value: str) -> str:
     if cleaned.casefold() in reserved_names:
         cleaned = f"_{cleaned}"
     return cleaned
+
+
+def _has_download_authorization(candidate: Candidate) -> bool:
+    if candidate.permission.state is PermissionState.DENIED:
+        return False
+    return (
+        candidate.permission.state is PermissionState.ALLOWED
+        or (
+            candidate.source == "youtube"
+            and candidate.download_authorization is not None
+            and candidate.download_authorization.basis
+            is AuthorizationBasis.USER_ATTESTATION
+        )
+    )
+
+
+def _apply_youtube_authorization(candidate: Candidate, video_ids: set[str]) -> None:
+    if (
+        candidate.source == "youtube"
+        and candidate.source_id in video_ids
+        and candidate.permission.state is not PermissionState.DENIED
+    ):
+        candidate.download_authorization = DownloadAuthorization(
+            basis=AuthorizationBasis.USER_ATTESTATION
+        )

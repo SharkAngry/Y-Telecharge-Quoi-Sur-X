@@ -29,17 +29,14 @@ python -m pip install -r requirements.txt
 
 ### Identifiants facultatifs
 
-- `YOUTUBE_API_KEY` active la recherche via YouTube Data API. La clé et le quota
-  sont facultatifs : leur absence ou l'épuisement du quota ne stoppe pas les
-  autres catalogues.
 - `JAMENDO_CLIENT_ID` active la recherche Jamendo. Crée un identifiant
   d'application dans le portail développeur Jamendo; ne l'ajoute pas au code.
+- YouTube est recherché via yt-dlp et ne demande pas de clé API.
 - Internet Archive et Openverse ne demandent pas d'identifiant pour cette CLI.
 
 Exemple dans un shell :
 
 ```bash
-export YOUTUBE_API_KEY="ta-cle"
 export JAMENDO_CLIENT_ID="ton-client-id"
 ```
 
@@ -48,6 +45,50 @@ export JAMENDO_CLIENT_ID="ton-client-id"
 ```bash
 python main.py morceaux.txt --output ./musique
 ```
+
+Le mode par défaut est `audio` :
+
+```bash
+python main.py morceaux.txt --mode audio --format mp3
+python main.py morceaux.txt --mode audio --format flac
+python main.py morceaux.txt --mode audio --format wav
+python main.py morceaux.txt --mode video --format mp4
+python main.py morceaux.txt --mode video --format webm
+```
+
+Après avoir examiné un résultat YouTube dans le rapport, l'utilisateur peut
+attester son autorisation pour cet identifiant :
+
+```bash
+python main.py morceaux.txt --authorize-youtube VIDEO_ID
+```
+
+Sans `--format`, le mode audio conserve le format source et le mode vidéo
+sélectionne MP4. Les combinaisons audio/vidéo incompatibles sont refusées.
+En mode audio, MP3, FLAC et WAV sont convertis avec FFmpeg si le format source
+est différent; si le fichier est déjà au format demandé, FFmpeg n'est pas requis.
+En mode vidéo, seuls les résultats YouTube peuvent être téléchargés. yt-dlp
+privilégie un fichier déjà multiplexé dans le conteneur demandé; si les flux
+audio et vidéo doivent être fusionnés, FFmpeg est requis. Sans FFmpeg, une
+tentative limitée aux fichiers vidéo autonomes est faite, sans contournement.
+
+FFmpeg est une dépendance système facultative. Pour les conversions et fusions
+qui en ont besoin, installe-le puis vérifie que la commande `ffmpeg` est
+disponible dans le `PATH` :
+
+```bash
+# Ubuntu / Debian
+sudo apt install ffmpeg
+
+# macOS avec Homebrew
+brew install ffmpeg
+```
+
+Sous Windows, installe FFmpeg depuis la [page de téléchargement officielle](https://ffmpeg.org/download.html)
+et ajoute son dossier `bin` au `PATH`.
+
+En cas d'absence lorsqu'il est nécessaire, le rapport signale explicitement
+`missing_dependency` ou `ffmpeg_required` et indique les instructions d'installation.
 
 Le rapport complet est écrit dans `./musique/results.json`. Pour le placer
 ailleurs :
@@ -68,19 +109,19 @@ python main.py morceaux.txt --output ./musique --report ./rapport.json
 - **Openverse** : conserve la licence annoncée, son URL et la page source; les
   métadonnées de licence ne constituent pas une vérification juridique
   indépendante.
-- **YouTube** : l'API officielle sert à trouver et identifier des vidéos. Un
-  résultat YouTube reste `unknown` pour le téléchargement et est conservé dans
-  le rapport, mais n'est pas téléchargé avec yt-dlp. Une licence Creative Commons
-  affichée par la vidéo n'autorise pas à elle seule l'extraction via yt-dlp.
-  `yt-dlp` n'est pas utilisé pour scraper la recherche YouTube ni pour contourner
-  le quota de l'API.
+- **YouTube** : les vidéos sont recherchées et identifiées avec yt-dlp; ces capacités
+  techniques ne constituent pas une autorisation. Les résultats restent
+  `unknown` sauf attestation explicite de l'utilisateur avec
+  `--authorize-youtube VIDEO_ID`. Cette attestation est enregistrée séparément
+  des métadonnées de licence et n'est pas une vérification juridique. Les
+  restrictions d'accès ne sont jamais contournées.
 - **Free Music Archive** n'est pas interrogé : son API publique est fermée et le
   scraping de résultats n'est pas autorisé sans approbation.
 
 Les licences inconnues ou absentes ne sont jamais traitées comme une permission.
 Si le téléchargement autorisé le mieux classé échoue, l'outil essaie le
-candidat autorisé suivant. Il conserve le format audio source; aucune conversion
-ni contournement de DRM/protection n'est effectué.
+candidat autorisé suivant. Une conversion ou fusion n'est effectuée qu'avec
+FFmpeg, sans contournement de DRM, protection ou restriction d'accès.
 
 ## Résultats et codes de sortie
 
@@ -92,14 +133,19 @@ téléchargée au lieu du meilleur résultat global, la CLI affiche aussi ce
 meilleur résultat et sa permission.
 
 - `0` : tous les titres ont été téléchargés.
-- `2` : fichier d'entrée illisible ou lignes mal formées.
+- `2` : fichier d'entrée illisible ou lignes mal formées, sauf si une erreur
+  opérationnelle de code `4` est aussi présente.
 - `3` : au moins un titre dont les recherches sont terminées n'a pas de
   correspondance fiable avec une source explicitement autorisée.
 - `4` : erreur de source, de réseau ou de téléchargement; la recherche peut être
-  incomplète. Ce code est prioritaire sur `3` si une panne empêche de conclure
-  sur l'autorisation.
+  incomplète.
+- `5` : aucun résultat YouTube compatible n'est disponible pour le mode vidéo.
 
-Une clé facultative manquante n'est pas, à elle seule, une erreur de lot.
+Si plusieurs catégories coexistent, la priorité des codes est `4`, puis `2`,
+`3`, `5` et enfin `0`. Le rapport JSON conserve le détail des erreurs d'entrée
+et des résultats de chaque chanson, même lorsqu'un autre code est prioritaire.
+
+Un identifiant Jamendo facultatif manquant n'est pas, à lui seul, une erreur de lot.
 
 ## Tests
 
