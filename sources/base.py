@@ -3,6 +3,11 @@ from typing import Protocol
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from download_errors import (
+    FailureDisposition,
+    classify_http_status,
+    failure_disposition,
+)
 from models import Candidate, TrackRequest
 
 
@@ -18,6 +23,11 @@ class SourceError(Exception):
         self.source = source
         self.code = code
         self.candidates = candidates or []
+        self.disposition = failure_disposition(code)
+
+    @property
+    def recoverable(self) -> bool:
+        return self.disposition is FailureDisposition.RECOVERABLE
 
 
 class SearchConnector(Protocol):
@@ -40,7 +50,9 @@ def get_json(url: str, source: str, timeout: int = 15) -> dict:
             return payload
     except HTTPError as exc:
         details = exc.read(2048).decode("utf-8", errors="replace")
-        code = "quota_exceeded" if "quota" in details.lower() else "http_error"
+        code = classify_http_status(exc.code)
+        if code == "http_error" and "quota" in details.lower():
+            code = "quota_exceeded"
         raise SourceError(source, code, f"HTTP {exc.code}: {details[:300]}") from exc
     except URLError as exc:
         raise SourceError(source, "network_error", str(exc.reason)) from exc

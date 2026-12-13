@@ -102,6 +102,39 @@ class MediaProcessorTests(unittest.TestCase):
             self.assertEqual(result.name, "Artist - Song.webm")
             self.assertEqual(result.read_bytes(), b"native video")
 
+    def test_video_container_remux_uses_ffmpeg_without_reencoding(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            staging = root / "staging"
+            output = root / "output"
+            staging.mkdir()
+            output.mkdir()
+            source = staging / "track.mkv"
+            source.write_bytes(b"source video")
+            commands = []
+
+            def fake_run(command, **kwargs):
+                commands.append(command)
+                Path(command[-1]).write_bytes(b"remuxed video")
+                return subprocess.CompletedProcess(command, 0, "", "")
+
+            with patch("media_processing.find_ffmpeg", return_value="/ffmpeg"):
+                with patch("media_processing.subprocess.run", side_effect=fake_run):
+                    result = MediaProcessor().process(
+                        source,
+                        output,
+                        "Artist - Song",
+                        DownloadOptions.from_values("video", "mp4"),
+                    )
+
+            self.assertEqual(result.name, "Artist - Song.mp4")
+            self.assertEqual(result.read_bytes(), b"remuxed video")
+            self.assertEqual(commands[0][0], "/ffmpeg")
+            self.assertIn("-c", commands[0])
+            self.assertIn("copy", commands[0])
+            self.assertIn("-f", commands[0])
+            self.assertIn("mp4", commands[0])
+
 
 if __name__ == "__main__":
     unittest.main()

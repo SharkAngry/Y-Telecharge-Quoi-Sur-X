@@ -8,7 +8,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from download_errors import DownloadFailure
+from download_errors import DownloadFailure, classify_http_status
 from media_processing import FFMPEG_INSTALL_HINT, find_ffmpeg
 from models import (
     AuthorizationBasis,
@@ -150,7 +150,20 @@ class HttpDownloader:
             ) from exc
         temporary_path = None
         try:
-            with _safe_open(request, timeout=30, source=candidate.source) as response:
+            response = _safe_open(request, timeout=30, source=candidate.source)
+        except HTTPError as exc:
+            raise DownloadFailure(
+                candidate.source,
+                classify_http_status(exc.code),
+                f"HTTP {exc.code}: {exc.reason}",
+            ) from exc
+        except (URLError, TimeoutError, OSError) as exc:
+            raise DownloadFailure(
+                candidate.source, "network_error", str(exc)
+            ) from exc
+
+        try:
+            with response:
                 content_type = response.headers.get_content_type().lower()
                 if not (
                     content_type.startswith("audio/")
@@ -188,8 +201,21 @@ class HttpDownloader:
                     delete=False,
                 ) as temporary_file:
                     temporary_path = Path(temporary_file.name)
-                    while chunk := response.read(64 * 1024):
-                        temporary_file.write(chunk)
+                    while True:
+                        try:
+                            chunk = response.read(64 * 1024)
+                        except (IncompleteRead, URLError, TimeoutError, OSError) as exc:
+                            raise DownloadFailure(
+                                candidate.source, "network_error", str(exc)
+                            ) from exc
+                        if not chunk:
+                            break
+                        try:
+                            temporary_file.write(chunk)
+                        except OSError as exc:
+                            raise DownloadFailure(
+                                candidate.source, "download_io_error", str(exc)
+                            ) from exc
 
             if temporary_path.stat().st_size == 0:
                 raise DownloadFailure(
@@ -201,7 +227,9 @@ class HttpDownloader:
             raise
         except HTTPError as exc:
             raise DownloadFailure(
-                candidate.source, "http_error", f"HTTP {exc.code}: {exc.reason}"
+                candidate.source,
+                classify_http_status(exc.code),
+                f"HTTP {exc.code}: {exc.reason}",
             ) from exc
         except FileExistsError as exc:
             raise DownloadFailure(
@@ -209,8 +237,12 @@ class HttpDownloader:
                 "file_exists",
                 f"Refusing to overwrite existing file: {output_path.name}",
             ) from exc
-        except (IncompleteRead, URLError, TimeoutError, OSError) as exc:
-            raise DownloadFailure(candidate.source, "download_error", str(exc)) from exc
+        except (IncompleteRead, URLError, TimeoutError) as exc:
+            raise DownloadFailure(candidate.source, "network_error", str(exc)) from exc
+        except OSError as exc:
+            raise DownloadFailure(
+                candidate.source, "download_io_error", str(exc)
+            ) from exc
         finally:
             if temporary_path and temporary_path.exists():
                 temporary_path.unlink()
@@ -341,6 +373,10 @@ class YtDlpDownloader:
                 candidate.source,
                 error_code,
                 error_message,
+            ) from exc
+        except (ConnectionError, TimeoutError) as exc:
+            raise DownloadFailure(
+                candidate.source, "network_error", str(exc)
             ) from exc
         except OSError as exc:
             raise DownloadFailure(

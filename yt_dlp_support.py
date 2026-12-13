@@ -1,3 +1,8 @@
+import re
+
+from download_errors import classify_http_status
+
+
 class YtDlpUnavailable(Exception):
     pass
 
@@ -14,9 +19,17 @@ def load_yt_dlp():
 
 def classify_yt_dlp_error(message: str) -> str:
     normalized = message.casefold()
+    http_status = re.search(r"\bhttp error\s+(\d{3})\b", normalized)
+    if http_status:
+        return classify_http_status(int(http_status.group(1)))
+
     restricted_markers = (
         "age-restricted",
         "age restricted",
+        "unauthorized",
+        "forbidden",
+        "access denied",
+        "not authorized",
         "geo-restricted",
         "geo restricted",
         "not available in your country",
@@ -48,4 +61,17 @@ def classify_yt_dlp_error(message: str) -> str:
     )
     if any(marker in normalized for marker in format_markers):
         return "format_unavailable"
-    return "technical_error"
+    network_markers = (
+        "timed out",
+        "timeout",
+        "connection reset",
+        "connection refused",
+        "connection aborted",
+        "network is unreachable",
+        "temporary failure",
+        "temporary error",
+        "failed to connect",
+    )
+    if any(marker in normalized for marker in network_markers):
+        return "network_error"
+    return "unclassified_error"

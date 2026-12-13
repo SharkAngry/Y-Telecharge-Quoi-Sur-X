@@ -83,53 +83,44 @@ def run_batch(
     outcomes = []
     for request in tracks:
         outcome = TrackOutcome(request=request, download_options=download_options)
-        for connector in connectors:
+        download_failed = False
+        terminal_source_error = False
+        ordered_connectors = _connectors_for_mode(connectors, download_options.mode)
+        for connector in ordered_connectors:
+            stop_after_search_error = False
             try:
                 candidates = connector.search(request)
-                for candidate in candidates:
-                    _apply_youtube_authorization(candidate, authorized_youtube_ids)
-                    (
-                        candidate.match_score,
-                        candidate.title_match_score,
-                        candidate.artist_match_score,
-                    ) = match_scores(request, candidate)
-                outcome.candidates.extend(candidates)
             except SourceError as exc:
-                for candidate in exc.candidates:
-                    _apply_youtube_authorization(candidate, authorized_youtube_ids)
-                    (
-                        candidate.match_score,
-                        candidate.title_match_score,
-                        candidate.artist_match_score,
-                    ) = match_scores(request, candidate)
-                outcome.candidates.extend(exc.candidates)
+                candidates = exc.candidates
                 outcome.failures.append(
                     SourceFailure(exc.source, exc.code, str(exc))
                 )
+                stop_after_search_error = not exc.recoverable
+                terminal_source_error = stop_after_search_error
 
-        outcome.candidates.sort(key=lambda candidate: candidate.match_score, reverse=True)
-        outcome.search_incomplete = any(
-            failure.code != "missing_credentials" for failure in outcome.failures
-        )
-        if outcome.candidates:
-            outcome.selected_candidate = outcome.candidates[0]
-        confident_authorized = [
-            candidate
-            for candidate in outcome.candidates
-            if candidate.match_score >= MIN_MATCH_SCORE
-            and candidate.title_match_score >= 0.80
-            and candidate.artist_match_score >= 0.60
-            and _has_download_authorization(candidate)
-            and (candidate.download_url or candidate.source == "youtube")
-            and (
-                download_options.mode is MediaMode.AUDIO
-                or candidate.source == "youtube"
+            for candidate in candidates:
+                _apply_youtube_authorization(candidate, authorized_youtube_ids)
+                (
+                    candidate.match_score,
+                    candidate.title_match_score,
+                    candidate.artist_match_score,
+                ) = match_scores(request, candidate)
+            outcome.candidates.extend(candidates)
+
+            if stop_after_search_error:
+                break
+
+            source_candidates = sorted(
+                (
+                    candidate
+                    for candidate in candidates
+                    if _is_confident_authorized(candidate, download_options)
+                ),
+                key=lambda candidate: candidate.match_score,
+                reverse=True,
             )
-        ]
-
-        if confident_authorized:
-            download_failures = []
-            for selected in confident_authorized:
+            terminal_download_failure = False
+            for selected in source_candidates:
                 try:
                     with tempfile.TemporaryDirectory(
                         prefix=".download-", dir=output_dir
@@ -156,9 +147,13 @@ def run_batch(
                             download_options,
                         )
                 except DownloadFailure as exc:
-                    download_failures.append(
+                    outcome.failures.append(
                         SourceFailure(exc.source, exc.code, str(exc))
                     )
+                    download_failed = True
+                    if not exc.recoverable:
+                        terminal_download_failure = True
+                        break
                     continue
 
                 outcome.selected_candidate = selected
@@ -166,41 +161,80 @@ def run_batch(
                 outcome.status = TrackStatus.DOWNLOADED
                 break
 
-            outcome.failures.extend(download_failures)
-            if outcome.status is not TrackStatus.DOWNLOADED:
+            if outcome.status is TrackStatus.DOWNLOADED:
+                break
+            if terminal_download_failure:
+                break
+
+        outcome.candidates.sort(key=lambda candidate: candidate.match_score, reverse=True)
+        outcome.search_incomplete = any(
+            failure.code != "missing_credentials" for failure in outcome.failures
+        )
+        if outcome.status is not TrackStatus.DOWNLOADED:
+            if outcome.candidates:
+                outcome.selected_candidate = outcome.candidates[0]
+            if download_failed:
                 outcome.status = TrackStatus.DOWNLOAD_ERROR
-        elif (
-            download_options.mode is MediaMode.VIDEO
-            and not any(
-                candidate.source == "youtube"
-                and candidate.match_score >= MIN_MATCH_SCORE
-                and candidate.title_match_score >= 0.80
-                and candidate.artist_match_score >= 0.60
-                for candidate in outcome.candidates
-            )
-            and not outcome.search_incomplete
-        ):
-            outcome.status = TrackStatus.NO_COMPATIBLE_SOURCE
-        elif any(
-            candidate.match_score >= MIN_MATCH_SCORE
-            and candidate.title_match_score >= 0.80
-            and candidate.artist_match_score >= 0.60
-            for candidate in outcome.candidates
-        ):
-            outcome.status = TrackStatus.NO_AUTHORIZED_SOURCE
-        elif outcome.search_incomplete:
-            outcome.status = TrackStatus.SOURCE_ERROR
-        elif not outcome.candidates:
-            outcome.status = TrackStatus.NO_AUTHORIZED_SOURCE
-        elif max(candidate.match_score for candidate in outcome.candidates) < MIN_MATCH_SCORE:
-            outcome.status = TrackStatus.NO_CONFIDENT_MATCH
-            outcome.selected_candidate = outcome.candidates[0]
-        else:
-            outcome.status = TrackStatus.NO_AUTHORIZED_SOURCE
-            outcome.selected_candidate = outcome.candidates[0]
+            elif terminal_source_error:
+                outcome.status = TrackStatus.SOURCE_ERROR
+            elif (
+                download_options.mode is MediaMode.VIDEO
+                and not any(
+                    candidate.source == "youtube"
+                    and _is_confident_match(candidate)
+                    for candidate in outcome.candidates
+                )
+                and not outcome.search_incomplete
+            ):
+                outcome.status = TrackStatus.NO_COMPATIBLE_SOURCE
+            elif any(_is_confident_match(candidate) for candidate in outcome.candidates):
+                outcome.status = TrackStatus.NO_AUTHORIZED_SOURCE
+            elif outcome.search_incomplete:
+                outcome.status = TrackStatus.SOURCE_ERROR
+            elif not outcome.candidates:
+                outcome.status = TrackStatus.NO_AUTHORIZED_SOURCE
+            elif max(candidate.match_score for candidate in outcome.candidates) < MIN_MATCH_SCORE:
+                outcome.status = TrackStatus.NO_CONFIDENT_MATCH
+            else:
+                outcome.status = TrackStatus.NO_AUTHORIZED_SOURCE
 
         outcomes.append(outcome)
     return outcomes
+
+
+def _connectors_for_mode(
+    connectors: list[SearchConnector], mode: MediaMode
+) -> list[SearchConnector]:
+    youtube_connectors = [
+        connector for connector in connectors if connector.name == "youtube"
+    ]
+    if mode is MediaMode.VIDEO:
+        return youtube_connectors
+    return youtube_connectors + [
+        connector for connector in connectors if connector.name != "youtube"
+    ]
+
+
+def _is_confident_match(candidate: Candidate) -> bool:
+    return (
+        candidate.match_score >= MIN_MATCH_SCORE
+        and candidate.title_match_score >= 0.80
+        and candidate.artist_match_score >= 0.60
+    )
+
+
+def _is_confident_authorized(
+    candidate: Candidate, download_options: DownloadOptions
+) -> bool:
+    return (
+        _is_confident_match(candidate)
+        and _has_download_authorization(candidate)
+        and (candidate.download_url or candidate.source == "youtube")
+        and (
+            download_options.mode is MediaMode.AUDIO
+            or candidate.source == "youtube"
+        )
+    )
 
 
 def match_scores(request: TrackRequest, candidate: Candidate) -> tuple[float, float, float]:

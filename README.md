@@ -1,8 +1,9 @@
-# Recherche et téléchargement musical multi-sources
+# Recherche et téléchargement musical audio/vidéo
 
-La CLI lit une liste de chansons, cherche des correspondances dans plusieurs
-catalogues, conserve tous les résultats dans `results.json` et ne télécharge que
-les correspondances suffisamment fiables avec une permission explicite.
+La CLI lit une liste de chansons, cherche des correspondances selon le pipeline
+choisi et écrit dans `results.json` les candidats des sources effectivement
+consultées. Elle ne télécharge que les correspondances suffisamment fiables
+avec une permission explicite.
 
 ## Entrée
 
@@ -67,10 +68,21 @@ Sans `--format`, le mode audio conserve le format source et le mode vidéo
 sélectionne MP4. Les combinaisons audio/vidéo incompatibles sont refusées.
 En mode audio, MP3, FLAC et WAV sont convertis avec FFmpeg si le format source
 est différent; si le fichier est déjà au format demandé, FFmpeg n'est pas requis.
-En mode vidéo, seuls les résultats YouTube peuvent être téléchargés. yt-dlp
-privilégie un fichier déjà multiplexé dans le conteneur demandé; si les flux
-audio et vidéo doivent être fusionnés, FFmpeg est requis. Sans FFmpeg, une
-tentative limitée aux fichiers vidéo autonomes est faite, sans contournement.
+
+En mode AUDIO, YouTube est recherché en premier et son candidat suffisamment
+fiable et autorisé est tenté avant toute autre source. Si la recherche se
+termine normalement sans candidat exploitable, ou si une erreur récupérable
+survient, la recherche continue dans l'ordre Jamendo, Internet Archive puis
+Openverse. Une restriction ou une erreur terminale arrête le fallback. Un
+téléchargement réussi arrête la recherche des sources suivantes. Le score ne
+permet donc pas à un candidat d'une autre source de passer avant YouTube.
+
+En mode VIDEO, seul YouTube est recherché et yt-dlp est le seul téléchargeur
+utilisé. Les connecteurs audio ne sont pas interrogés et il n'y a pas de
+fallback vers eux. yt-dlp privilégie un fichier déjà multiplexé dans le
+conteneur demandé; si les flux audio et vidéo doivent être fusionnés, FFmpeg
+est requis. Sans FFmpeg, une tentative limitée aux fichiers vidéo autonomes est
+faite, sans contournement.
 
 FFmpeg est une dépendance système facultative. Pour les conversions et fusions
 qui en ont besoin, installe-le puis vérifie que la commande `ffmpeg` est
@@ -119,26 +131,34 @@ python main.py morceaux.txt --output ./musique --report ./rapport.json
   scraping de résultats n'est pas autorisé sans approbation.
 
 Les licences inconnues ou absentes ne sont jamais traitées comme une permission.
-Si le téléchargement autorisé le mieux classé échoue, l'outil essaie le
-candidat autorisé suivant. Une conversion ou fusion n'est effectuée qu'avec
-FFmpeg, sans contournement de DRM, protection ou restriction d'accès.
+Après un échec technique récupérable propre à une source ou si le contenu est
+indisponible (notamment HTTP 404), l'outil peut passer au candidat autorisé de
+la source suivante. Les HTTP 401/403 (et 451), les refus d'autorisation, les
+erreurs de configuration ou d'environnement (dont HTTP 407 et les dépendances
+manquantes) arrêtent le fallback. Les erreurs réseau d'une source peuvent être
+récupérables; les erreurs d'écriture locales ne le sont pas. Une erreur
+non classifiée est terminale, et les exceptions de programmation ne sont pas
+converties en erreurs récupérables. Une conversion ou fusion n'est effectuée
+qu'avec FFmpeg, sans contournement de DRM, protection ou restriction d'accès.
 
 ## Résultats et codes de sortie
 
-Chaque titre garde son statut, les candidats, le score de correspondance, les
-informations de licence/permission, les erreurs par source et un indicateur si
-une panne a rendu la recherche incomplète. Les recherches et téléchargements
-continuent pour les autres titres après une erreur. Si une autre source est
-téléchargée au lieu du meilleur résultat global, la CLI affiche aussi ce
-meilleur résultat et sa permission.
+Chaque titre garde son statut, les candidats des sources consultées, le score
+de correspondance, les informations de licence/permission, les erreurs par
+source et un indicateur si une panne a rendu la recherche incomplète. Les
+recherches et téléchargements continuent pour les autres titres après une
+erreur. Si une autre source est téléchargée au lieu du meilleur résultat parmi
+les candidats consultés, la CLI affiche aussi ce meilleur résultat et sa
+permission.
 
 - `0` : tous les titres ont été téléchargés.
-- `2` : fichier d'entrée illisible ou lignes mal formées, sauf si une erreur
+- `2` : arguments CLI invalides, fichier d'entrée illisible/vide ou lignes mal
+  formées, ou impossibilité de créer le dossier de sortie; sauf si une erreur
   opérationnelle de code `4` est aussi présente.
 - `3` : au moins un titre dont les recherches sont terminées n'a pas de
   correspondance fiable avec une source explicitement autorisée.
-- `4` : erreur de source, de réseau ou de téléchargement; la recherche peut être
-  incomplète.
+- `4` : erreur de source, de réseau, de téléchargement ou d'écriture du rapport;
+  la recherche peut être incomplète.
 - `5` : aucun résultat YouTube compatible n'est disponible pour le mode vidéo.
 
 Si plusieurs catégories coexistent, la priorité des codes est `4`, puis `2`,
