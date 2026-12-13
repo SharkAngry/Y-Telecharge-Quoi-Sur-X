@@ -1227,14 +1227,39 @@ class OrchestratorTests(unittest.TestCase):
         request = TrackRequest("Artist", "Song", 1)
 
         with tempfile.TemporaryDirectory() as temporary_directory:
-            outcomes = run_batch(
-                [request],
-                [StaticConnector("source", [unknown])],
-                Path(temporary_directory),
-            )
+            with patch("orchestrator.HttpDownloader") as http_downloader:
+                outcomes = run_batch(
+                    [request],
+                    [StaticConnector("source", [unknown])],
+                    Path(temporary_directory),
+                )
 
         self.assertEqual(outcomes[0].status, TrackStatus.NO_AUTHORIZED_SOURCE)
         self.assertIsNone(outcomes[0].downloaded_path)
+        http_downloader.assert_not_called()
+
+    def test_youtube_unknown_permission_requires_attestation_for_exact_video_id(self):
+        track = TrackRequest("Artist", "Song", 1)
+        match = candidate(
+            source="youtube",
+            permission=PermissionState.UNKNOWN,
+            download_url=None,
+        )
+        match.source_id = "video-id"
+        match.page_url = "https://www.youtube.com/watch?v=video-id"
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("orchestrator.YtDlpDownloader") as ytdlp_downloader:
+                outcomes = run_batch(
+                    [track],
+                    [StaticConnector("youtube", [match])],
+                    Path(temporary_directory),
+                    authorized_youtube_ids={"different-video-id"},
+                )
+
+        self.assertEqual(outcomes[0].status, TrackStatus.NO_AUTHORIZED_SOURCE)
+        self.assertIsNone(match.download_authorization)
+        ytdlp_downloader.assert_not_called()
 
     def test_similar_but_different_title_is_not_downloaded(self):
         near_match = candidate(title="Songwriter")

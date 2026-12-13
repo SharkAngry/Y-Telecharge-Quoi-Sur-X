@@ -6,6 +6,8 @@ import tempfile
 import types
 import unittest
 from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlparse
+from urllib.request import Request
 from unittest.mock import patch
 
 from download_errors import FailureDisposition, classify_http_status
@@ -23,6 +25,7 @@ from models import (
 from sources.internet_archive import InternetArchiveConnector
 from sources.jamendo import JamendoConnector
 from sources.openverse import OpenverseConnector
+from sources.registry import default_connectors
 from sources.youtube_ytdlp import YouTubeYtDlpConnector
 from sources.base import SourceError
 from yt_dlp_support import YtDlpUnavailable, classify_yt_dlp_error
@@ -62,7 +65,7 @@ class ConnectorTests(unittest.TestCase):
     @patch("sources.jamendo.get_json")
     def test_jamendo_requires_download_flag_and_known_license(self, get_json):
         get_json.return_value = {
-            "headers": {"status": "success"},
+            "headers": {"status": "succeed", "code": 0},
             "results": [
                 {
                     "id": 10,
@@ -83,10 +86,90 @@ class ConnectorTests(unittest.TestCase):
 
         results = JamendoConnector("test-client").search(self.request)
 
+        url, source = get_json.call_args.args
+        parsed_url = urlparse(url)
+        request = Request(url)
+        query = parse_qs(parsed_url.query)
+        self.assertEqual(source, "jamendo")
+        self.assertEqual(parsed_url.scheme, "https")
+        self.assertEqual(parsed_url.netloc, "api.jamendo.com")
+        self.assertEqual(parsed_url.path, "/v3.0/tracks/")
+        self.assertEqual(request.get_method(), "GET")
+        self.assertEqual(query["client_id"], ["test-client"])
+        self.assertEqual(query["format"], ["json"])
+        self.assertEqual(query["search"], ["Artist Song"])
+        self.assertEqual(query["limit"], ["10"])
+        self.assertEqual(query["include"], ["licenses"])
+        self.assertEqual(query["type"], ["single albumtrack"])
+        self.assertIn("type=single+albumtrack", parsed_url.query)
         self.assertEqual(results[0].permission.state, PermissionState.ALLOWED)
         self.assertIsNotNone(results[0].download_url)
         self.assertEqual(results[1].permission.state, PermissionState.DENIED)
         self.assertIsNone(results[1].download_url)
+
+    @patch("sources.jamendo.get_json", return_value={"headers": {"status": "success"}, "results": []})
+    def test_jamendo_accepts_success_response_without_results(self, get_json):
+        self.assertEqual(JamendoConnector("test-client").search(self.request), [])
+
+    def test_jamendo_requires_client_id(self):
+        with self.assertRaises(SourceError) as raised:
+            JamendoConnector(None).search(self.request)
+
+        self.assertEqual(raised.exception.code, "missing_credentials")
+
+    @patch(
+        "sources.jamendo.get_json",
+        return_value={
+            "headers": {
+                "status": "failed",
+                "code": 5,
+                "error_message": "Invalid Client Id: test-client",
+            },
+            "results": [],
+        },
+    )
+    def test_jamendo_reports_api_error_without_exposing_client_id(self, get_json):
+        with self.assertRaises(SourceError) as raised:
+            JamendoConnector("test-client").search(self.request)
+
+        self.assertEqual(raised.exception.code, "global_configuration_error")
+        self.assertNotIn("test-client", str(raised.exception))
+        self.assertIn("[redacted]", str(raised.exception))
+
+    def test_jamendo_http_error_is_classified_and_client_id_is_redacted(self):
+        client_id = "test-client"
+        url = (
+            "https://api.jamendo.com/v3.0/tracks/"
+            "?client_id=test-client&format=json"
+        )
+        http_error = HTTPError(
+            url,
+            403,
+            "Forbidden",
+            {},
+            io.BytesIO(b"request rejected for test-client"),
+        )
+
+        with patch("sources.base.urlopen", side_effect=http_error):
+            with self.assertRaises(SourceError) as raised:
+                JamendoConnector(client_id).search(self.request)
+
+        self.assertEqual(raised.exception.code, "access_restricted")
+        self.assertNotIn(client_id, str(raised.exception))
+
+    def test_jamendo_invalid_json_response_is_structured(self):
+        with patch("sources.base.urlopen", return_value=io.BytesIO(b"not json")):
+            with self.assertRaises(SourceError) as raised:
+                JamendoConnector("test-client").search(self.request)
+
+        self.assertEqual(raised.exception.code, "invalid_response")
+
+    def test_default_connectors_read_jamendo_client_id_from_environment(self):
+        with patch("sources.registry.os.getenv", return_value="test-client"):
+            connectors = default_connectors()
+
+        jamendo = next(connector for connector in connectors if connector.name == "jamendo")
+        self.assertEqual(jamendo.client_id, "test-client")
 
     @patch("sources.internet_archive.get_json")
     def test_internet_archive_requires_explicit_license_and_public_audio_file(

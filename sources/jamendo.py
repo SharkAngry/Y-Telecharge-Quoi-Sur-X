@@ -1,4 +1,4 @@
-from urllib.parse import urlencode
+from urllib.parse import quote, quote_plus, urlencode
 
 from license_policy import identify_license
 from models import (
@@ -28,19 +28,43 @@ class JamendoConnector:
                 "format": "json",
                 "search": f"{request.artist} {request.title}",
                 "limit": 10,
-                "type": "both",
+                "type": "single albumtrack",
                 "include": "licenses",
             }
         )
-        response = get_json(f"{self.tracks_endpoint}?{params}", self.name)
+        try:
+            response = get_json(f"{self.tracks_endpoint}?{params}", self.name)
+        except SourceError as exc:
+            message = _redact_client_id(str(exc), self.client_id)
+            raise SourceError(exc.source, exc.code, message, exc.candidates) from exc
+
         headers = response.get("headers")
         tracks = response.get("results")
-        if (
-            not isinstance(headers, dict)
-            or headers.get("status") != "success"
-            or not isinstance(tracks, list)
-        ):
-            raise SourceError(self.name, "invalid_response", "Jamendo did not return a successful search response.")
+        if not isinstance(headers, dict):
+            raise SourceError(
+                self.name, "invalid_response", "Jamendo response is missing its headers object."
+            )
+
+        status = headers.get("status")
+        api_code = headers.get("code")
+        success_code = api_code is None or (
+            not isinstance(api_code, bool) and str(api_code) == "0"
+        )
+        if status not in {"succeed", "success"} or not success_code:
+            code = _jamendo_failure_code(api_code)
+            message = _redact_client_id(
+                f"Jamendo API returned status {status!r} (code {api_code!r}).",
+                self.client_id,
+            )
+            api_message = headers.get("error_message")
+            if isinstance(api_message, str) and api_message.strip():
+                message += f" {_redact_client_id(api_message.strip(), self.client_id)}"
+            raise SourceError(self.name, code, message)
+        if not isinstance(tracks, list):
+            raise SourceError(
+                self.name, "invalid_response", "Jamendo response is missing its results list."
+            )
+
         candidates = []
         for track in tracks:
             if not isinstance(track, dict):
@@ -117,3 +141,24 @@ def _positive_int(value) -> int | None:
     except (TypeError, ValueError):
         return None
     return parsed if parsed > 0 else None
+
+
+def _jamendo_failure_code(api_code) -> str:
+    if isinstance(api_code, bool):
+        return "invalid_response"
+    try:
+        code = int(api_code)
+    except (TypeError, ValueError):
+        return "invalid_response"
+    if code == 6:
+        return "quota_exceeded"
+    if code in {5, 11, 12, 13, 101}:
+        return "global_configuration_error"
+    return "invalid_response"
+
+
+def _redact_client_id(message: str, client_id: str) -> str:
+    for value in {client_id, quote(client_id, safe=""), quote_plus(client_id)}:
+        if value:
+            message = message.replace(value, "[redacted]")
+    return message
