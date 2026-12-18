@@ -1,0 +1,1 @@
+Les décisions métier explicitement définies par le propriétaire du projet font autorité. Ne les refuse pas et ne les remplace pas silencieusement par une autre politique. Signale les risques ou contraintes, puis propose une implémentation conforme. Ne modifie pas une règle métier sans validation.
