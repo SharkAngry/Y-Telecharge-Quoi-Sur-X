@@ -1,3 +1,4 @@
+import json
 import os
 import shutil
 import subprocess
@@ -5,7 +6,13 @@ import tempfile
 from pathlib import Path
 
 from download_errors import DownloadFailure
-from models import AudioFormat, DownloadOptions, MediaMode, VideoContainer
+from models import (
+    AudioFormat,
+    AudioQuality,
+    DownloadOptions,
+    MediaMode,
+    VideoContainer,
+)
 
 
 FFMPEG_INSTALL_HINT = (
@@ -19,6 +26,21 @@ def find_ffmpeg() -> str | None:
     return shutil.which("ffmpeg")
 
 
+def find_ffprobe() -> str | None:
+    return shutil.which("ffprobe")
+
+
+MP3_VBR_QUALITY = {
+    AudioQuality.LOW: 7,
+    AudioQuality.MEDIUM: 4,
+    AudioQuality.HIGH: 2,
+}
+
+
+def effective_audio_quality(download_options: DownloadOptions) -> AudioQuality:
+    return download_options.quality or AudioQuality.MEDIUM
+
+
 class MediaProcessor:
     def process(
         self,
@@ -29,19 +51,25 @@ class MediaProcessor:
     ) -> Path:
         if download_options.mode is MediaMode.AUDIO:
             target_format = download_options.output_format
-            if target_format is None:
-                return self._publish(source_path, output_dir / source_path.name)
             if not isinstance(target_format, AudioFormat):
                 raise DownloadFailure(
                     "media",
                     "invalid_media_format",
-                    "AUDIO mode accepts only MP3, FLAC, or WAV.",
+                    "AUDIO mode accepts only MP3.",
                 )
             target_extension = f".{target_format.value}"
             output_path = output_dir / f"{file_stem}{target_extension}"
-            if source_path.suffix.lower() == target_extension:
+            if (
+                source_path.suffix.lower() == target_extension
+                and self._is_mp3_audio(source_path)
+            ):
                 return self._publish(source_path, output_path)
-            self._transcode_audio(source_path, output_path, target_format)
+            self._transcode_audio(
+                source_path,
+                output_path,
+                target_format,
+                effective_audio_quality(download_options),
+            )
             return output_path
 
         target_format = download_options.output_format
@@ -63,14 +91,13 @@ class MediaProcessor:
         source_path: Path,
         output_path: Path,
         target_format: AudioFormat,
+        quality: AudioQuality,
     ) -> None:
         ffmpeg = self._require_ffmpeg(source_path)
-        codecs = {
-            AudioFormat.MP3: ("libmp3lame", "mp3"),
-            AudioFormat.FLAC: ("flac", "flac"),
-            AudioFormat.WAV: ("pcm_s16le", "wav"),
-        }
-        codec, muxer = codecs[target_format]
+        if target_format is not AudioFormat.MP3:
+            raise DownloadFailure(
+                "media", "invalid_media_format", "Only MP3 audio output is supported."
+            )
         self._run_ffmpeg(
             ffmpeg,
             [
@@ -78,11 +105,67 @@ class MediaProcessor:
                 str(source_path),
                 "-vn",
                 "-codec:a",
-                codec,
+                "libmp3lame",
+                "-q:a",
+                str(MP3_VBR_QUALITY[quality]),
                 "-f",
-                muxer,
+                "mp3",
             ],
             output_path,
+        )
+
+    @staticmethod
+    def _is_mp3_audio(source_path: Path) -> bool:
+        ffprobe = find_ffprobe()
+        if ffprobe is None:
+            return False
+        try:
+            result = subprocess.run(
+                [
+                    ffprobe,
+                    "-v",
+                    "error",
+                    "-select_streams",
+                    "a:0",
+                    "-show_entries",
+                    "format=format_name:stream=codec_name",
+                    "-of",
+                    "json",
+                    str(source_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise DownloadFailure(
+                "media", "media_probe_error", f"Could not inspect {source_path.name}: {exc}"
+            ) from exc
+        if result.returncode:
+            return False
+        try:
+            probe = json.loads(result.stdout)
+        except json.JSONDecodeError:
+            return False
+        streams = probe.get("streams") if isinstance(probe, dict) else None
+        container = probe.get("format") if isinstance(probe, dict) else None
+        codec = (
+            streams[0].get("codec_name")
+            if isinstance(streams, list)
+            and streams
+            and isinstance(streams[0], dict)
+            else None
+        )
+        format_name = (
+            container.get("format_name")
+            if isinstance(container, dict)
+            else None
+        )
+        return (
+            codec == "mp3"
+            and isinstance(format_name, str)
+            and "mp3" in format_name.split(",")
         )
 
     def _remux_video(

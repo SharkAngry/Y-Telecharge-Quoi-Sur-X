@@ -9,6 +9,7 @@ from unittest.mock import patch
 
 import main
 from downloaders import DownloadFailure
+from media_processing import MediaProcessor
 from models import (
     Candidate,
     DownloadPermission,
@@ -57,6 +58,25 @@ class StaticConnector:
 
 
 class MainTests(unittest.TestCase):
+    def setUp(self):
+        original_process = MediaProcessor.process
+
+        def fake_process(processor, source_path, output_dir, file_stem, options):
+            if options.mode.value == "video":
+                return original_process(
+                    processor, source_path, output_dir, file_stem, options
+                )
+            return output_dir / f"{file_stem}.mp3"
+
+        self.processor_patch = patch(
+            "orchestrator.MediaProcessor.process",
+            new=fake_process,
+        )
+        self.processor_patch.start()
+
+    def tearDown(self):
+        self.processor_patch.stop()
+
     def test_video_mode_downloads_unknown_youtube_result_without_attestation(self):
         youtube_candidate = candidate(
             source="youtube",
@@ -110,6 +130,11 @@ class MainTests(unittest.TestCase):
         self.assertEqual(report["tracks"][0]["status"], TrackStatus.DOWNLOADED.value)
         self.assertEqual(report["tracks"][0]["download_options"]["mode"], "video")
         self.assertEqual(report["tracks"][0]["download_options"]["output_format"], "mp4")
+        self.assertEqual(
+            report["tracks"][0]["download_options"],
+            {"mode": "video", "output_format": "mp4"},
+        )
+        self.assertNotIn("audio_quality", report["tracks"][0])
         self.assertEqual(report["tracks"][0]["selected_candidate"]["source"], "youtube")
         self.assertEqual(
             report["tracks"][0]["selected_candidate"]["permission"]["state"],
@@ -315,6 +340,60 @@ class MainTests(unittest.TestCase):
             report["tracks"][0]["status"],
             TrackStatus.DOWNLOAD_ERROR.value,
         )
+
+    def test_conversion_failure_is_reported_and_preserves_source_audio(self):
+        source_candidate = candidate(source="archive")
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            track_list = Path(temporary_directory) / "tracks.txt"
+            output_dir = Path(temporary_directory) / "music"
+            track_list.write_text("Artist\tSong\n", encoding="utf-8")
+
+            class FakeDownloader:
+                def download(
+                    self, selected, staging_dir, file_stem, download_options
+                ):
+                    path = staging_dir / f"{file_stem}.ogg"
+                    path.write_bytes(b"source audio")
+                    return path
+
+            with patch(
+                "application.default_connectors",
+                return_value=[StaticConnector("archive", [source_candidate])],
+            ):
+                with patch("orchestrator.HttpDownloader", FakeDownloader):
+                    with patch(
+                        "orchestrator.MediaProcessor.process",
+                        side_effect=DownloadFailure(
+                            "media", "media_processing_error", "invalid audio"
+                        ),
+                    ):
+                        with patch.object(
+                            sys,
+                            "argv",
+                            [
+                                "main.py",
+                                str(track_list),
+                                "--output",
+                                str(output_dir),
+                            ],
+                        ):
+                            with contextlib.redirect_stdout(io.StringIO()):
+                                with contextlib.redirect_stderr(io.StringIO()):
+                                    exit_code = main.main()
+
+            report = json.loads(
+                (output_dir / "results.json").read_text(encoding="utf-8")
+            )
+            track_result = report["tracks"][0]
+            preserved = Path(track_result["preserved_source_path"])
+            self.assertEqual(preserved.read_bytes(), b"source audio")
+
+        self.assertEqual(exit_code, main.EXIT_PARTIAL_FAILURE)
+        self.assertEqual(
+            track_result["status"],
+            TrackStatus.CONVERSION_ERROR.value,
+        )
+        self.assertIsNone(track_result["downloaded_path"])
 
     def test_unmatched_youtube_authorization_is_warned_and_reported(self):
         youtube_candidate = candidate(

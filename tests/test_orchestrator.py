@@ -1,3 +1,4 @@
+import os
 import tempfile
 import types
 import unittest
@@ -5,8 +6,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 from downloaders import DownloadFailure
+from media_processing import MediaProcessor
 from models import (
     AuthorizationBasis,
+    AudioQuality,
+    AudioQualitySelection,
+    AudioQualitySelectionStatus,
     Candidate,
     DownloadOptions,
     DownloadPermission,
@@ -55,6 +60,25 @@ class StaticConnector:
 
 
 class OrchestratorTests(unittest.TestCase):
+    def setUp(self):
+        original_process = MediaProcessor.process
+
+        def fake_process(processor, source_path, output_dir, file_stem, options):
+            if options.mode.value == "video":
+                return original_process(
+                    processor, source_path, output_dir, file_stem, options
+                )
+            return output_dir / f"{file_stem}.mp3"
+
+        self.processor_patch = patch(
+            "orchestrator.MediaProcessor.process",
+            new=fake_process,
+        )
+        self.processor_patch.start()
+
+    def tearDown(self):
+        self.processor_patch.stop()
+
     def test_youtube_attestation_authorizes_exact_id_without_changing_source_permission(self):
         track = TrackRequest("Artist", "Song", 1)
         match = candidate(
@@ -155,6 +179,215 @@ class OrchestratorTests(unittest.TestCase):
         ytdlp_downloader.return_value.download.assert_called_once()
         http_downloader.assert_not_called()
 
+    def test_audio_conversion_uses_next_available_name_on_collisions(self):
+        request = TrackRequest("Artist", "Song", 1)
+        file_stem = make_file_stem(request)
+        downloaded_stems = []
+
+        class FakeDownloader:
+            def download(self, selected, output_dir, file_stem, download_options):
+                downloaded_stems.append(file_stem)
+                path = output_dir / f"{file_stem}.ogg"
+                path.write_bytes(b"source audio")
+                return path
+
+        def fake_process(processor, source_path, output_dir, file_stem, options):
+            output_path = output_dir / f"{file_stem}.mp3"
+            if output_path.exists():
+                raise DownloadFailure(
+                    "media", "file_exists", "Refusing to overwrite existing file."
+                )
+            output_path.write_bytes(b"converted audio")
+            return output_path
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            output_dir = Path(temporary_directory)
+            existing_paths = [
+                output_dir / f"{file_stem}.mp3",
+                output_dir / f"{file_stem} (2).mp3",
+            ]
+            for path in existing_paths:
+                path.write_bytes(b"existing audio")
+
+            with patch("orchestrator.HttpDownloader", FakeDownloader):
+                with patch("orchestrator.MediaProcessor.process", new=fake_process):
+                    outcomes = run_batch(
+                        [request],
+                        [StaticConnector("archive", [candidate()])],
+                        output_dir,
+                    )
+
+            self.assertEqual(outcomes[0].status, TrackStatus.DOWNLOADED)
+            self.assertEqual(downloaded_stems, [f"{file_stem} (3)"])
+            self.assertEqual(
+                [path.read_bytes() for path in existing_paths],
+                [b"existing audio", b"existing audio"],
+            )
+            self.assertEqual(
+                (output_dir / f"{file_stem} (3).mp3").read_bytes(),
+                b"converted audio",
+            )
+
+        self.assertEqual(
+            Path(outcomes[0].downloaded_path).name,
+            f"{file_stem} (3).mp3",
+        )
+
+    def test_video_conversion_uses_next_available_name_on_collisions(self):
+        request = TrackRequest("Artist", "Song", 1)
+        file_stem = make_file_stem(request)
+        youtube_match = candidate(
+            source="youtube",
+            permission=PermissionState.UNKNOWN,
+            download_url=None,
+        )
+        downloaded_stems = []
+
+        class FakeDownloader:
+            def download(self, selected, output_dir, file_stem, download_options):
+                downloaded_stems.append(file_stem)
+                path = output_dir / f"{file_stem}.mp4"
+                path.write_bytes(b"source video")
+                return path
+
+        def fake_process(processor, source_path, output_dir, file_stem, options):
+            output_path = output_dir / f"{file_stem}.mp4"
+            if output_path.exists():
+                raise DownloadFailure(
+                    "media", "file_exists", "Refusing to overwrite existing file."
+                )
+            output_path.write_bytes(b"converted video")
+            return output_path
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            output_dir = Path(temporary_directory)
+            existing_path = output_dir / f"{file_stem}.mp4"
+            existing_path.write_bytes(b"existing video")
+
+            with patch("orchestrator.YtDlpDownloader", FakeDownloader):
+                with patch("orchestrator.MediaProcessor.process", new=fake_process):
+                    outcomes = run_batch(
+                        [request],
+                        [StaticConnector("youtube", [youtube_match])],
+                        output_dir,
+                        DownloadOptions.from_values("video"),
+                    )
+
+            self.assertEqual(outcomes[0].status, TrackStatus.DOWNLOADED)
+            self.assertEqual(downloaded_stems, [f"{file_stem} (2)"])
+            self.assertEqual(existing_path.read_bytes(), b"existing video")
+            self.assertEqual(
+                (output_dir / f"{file_stem} (2).mp4").read_bytes(),
+                b"converted video",
+            )
+
+        self.assertEqual(
+            Path(outcomes[0].downloaded_path).name,
+            f"{file_stem} (2).mp4",
+        )
+
+    def test_video_webm_name_is_selected_before_download(self):
+        request = TrackRequest("Artist", "Song", 1)
+        file_stem = make_file_stem(request)
+        youtube_match = candidate(
+            source="youtube",
+            permission=PermissionState.UNKNOWN,
+            download_url=None,
+        )
+        downloaded_stems = []
+
+        class FakeDownloader:
+            def download(self, selected, output_dir, file_stem, download_options):
+                downloaded_stems.append(file_stem)
+                path = output_dir / f"{file_stem}.webm"
+                path.write_bytes(b"source video")
+                return path
+
+        def fake_process(processor, source_path, output_dir, file_stem, options):
+            output_path = output_dir / f"{file_stem}.webm"
+            if output_path.exists():
+                raise DownloadFailure(
+                    "media", "file_exists", "Refusing to overwrite existing file."
+                )
+            output_path.write_bytes(b"converted video")
+            return output_path
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            output_dir = Path(temporary_directory)
+            existing_path = output_dir / f"{file_stem}.webm"
+            existing_path.write_bytes(b"existing video")
+
+            with patch("orchestrator.YtDlpDownloader", FakeDownloader):
+                with patch("orchestrator.MediaProcessor.process", new=fake_process):
+                    outcomes = run_batch(
+                        [request],
+                        [StaticConnector("youtube", [youtube_match])],
+                        output_dir,
+                        DownloadOptions.from_values("video", "webm"),
+                    )
+
+            self.assertEqual(outcomes[0].status, TrackStatus.DOWNLOADED)
+            self.assertEqual(downloaded_stems, [f"{file_stem} (2)"])
+            self.assertEqual(existing_path.read_bytes(), b"existing video")
+            self.assertEqual(
+                (output_dir / f"{file_stem} (2).webm").read_bytes(),
+                b"converted video",
+            )
+
+    def test_concurrent_publication_collision_uses_next_name_without_overwriting(self):
+        request = TrackRequest("Artist", "Song", 1)
+        file_stem = make_file_stem(request)
+        youtube_match = candidate(
+            source="youtube",
+            permission=PermissionState.UNKNOWN,
+            download_url=None,
+        )
+        downloaded_stems = []
+        publication_paths = []
+
+        class FakeDownloader:
+            def download(self, selected, output_dir, file_stem, download_options):
+                downloaded_stems.append(file_stem)
+                path = output_dir / f"{file_stem}.mp4"
+                path.write_bytes(b"source video")
+                return path
+
+        real_link = os.link
+        collision_path = None
+
+        def publish_with_concurrent_collision(source_path, output_path):
+            output_path = Path(output_path)
+            publication_paths.append(output_path)
+            if output_path == collision_path:
+                output_path.write_bytes(b"concurrent video")
+            return real_link(source_path, output_path)
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            output_dir = Path(temporary_directory)
+            collision_path = output_dir / f"{file_stem}.mp4"
+
+            with patch("orchestrator.YtDlpDownloader", FakeDownloader):
+                with patch(
+                    "orchestrator.os.link",
+                    side_effect=publish_with_concurrent_collision,
+                ):
+                    outcomes = run_batch(
+                        [request],
+                        [StaticConnector("youtube", [youtube_match])],
+                        output_dir,
+                        DownloadOptions.from_values("video"),
+                    )
+
+            alternate_path = output_dir / f"{file_stem} (2).mp4"
+            self.assertEqual(outcomes[0].status, TrackStatus.DOWNLOADED)
+            self.assertEqual(downloaded_stems, [file_stem])
+            self.assertEqual(
+                publication_paths,
+                [collision_path, alternate_path],
+            )
+            self.assertEqual(collision_path.read_bytes(), b"concurrent video")
+            self.assertEqual(alternate_path.read_bytes(), b"source video")
+
     def test_explicit_audio_format_is_passed_through_ytdlp_and_media_processing(self):
         track = TrackRequest("Artist", "Song", 1)
         match = candidate(source="youtube")
@@ -217,9 +450,315 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(outcomes[0].status, TrackStatus.DOWNLOADED)
         self.assertEqual(
             report_dict(outcomes, [])["tracks"][0]["download_options"],
-            {"mode": "audio", "output_format": "mp3"},
+            {"mode": "audio", "output_format": "mp3", "quality": None},
         )
 
+    def test_quality_report_marks_non_youtube_sources_unsupported(self):
+        class FakeDownloader:
+            def download(self, selected, output_dir, file_stem, download_options):
+                path = output_dir / f"{file_stem}.flac"
+                path.write_bytes(b"source audio")
+                return path
+
+        for source in ("jamendo", "openverse", "internet_archive"):
+            with self.subTest(source=source):
+                track = TrackRequest("Artist", "Song", 1)
+                match = candidate(source=source)
+                with tempfile.TemporaryDirectory() as temporary_directory:
+                    with patch("orchestrator.HttpDownloader", FakeDownloader):
+                        outcomes = run_batch(
+                            [track],
+                            [StaticConnector(source, [match])],
+                            Path(temporary_directory),
+                            DownloadOptions.from_values(
+                                "audio", quality="high"
+                            ),
+                        )
+
+                quality_report = report_dict(outcomes, [])["tracks"][0][
+                    "audio_quality"
+                ]
+                self.assertEqual(
+                    quality_report["source_selection"]["status"],
+                    "unsupported",
+                )
+                self.assertEqual(
+                    quality_report["source_selection"]["requested"],
+                    "high",
+                )
+                self.assertEqual(quality_report["mp3_encoding"]["vbr_q"], 2)
+
+    def test_youtube_quality_selection_is_preserved_in_report(self):
+        track = TrackRequest("Artist", "Song", 1)
+        match = candidate(
+            source="youtube",
+            permission=PermissionState.UNKNOWN,
+            download_url=None,
+        )
+        match.source_id = "video-id"
+        match.page_url = "https://www.youtube.com/watch?v=video-id"
+        match.audio_quality_selection = AudioQualitySelection(
+            requested=AudioQuality.HIGH,
+            status=AudioQualitySelectionStatus.SELECTED,
+            selection_level=AudioQuality.HIGH,
+            format_id="audio-256",
+            abr=256,
+            asr=48000,
+            acodec="opus",
+        )
+
+        class FakeYtDlpDownloader:
+            def download(self, selected, output_dir, file_stem, download_options):
+                path = output_dir / f"{file_stem}.webm"
+                path.write_bytes(b"source audio")
+                return path
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("orchestrator.YtDlpDownloader", FakeYtDlpDownloader):
+                outcomes = run_batch(
+                    [track],
+                    [StaticConnector("youtube", [match])],
+                    Path(temporary_directory),
+                    DownloadOptions.from_values("audio", quality="high"),
+                )
+
+        quality_report = report_dict(outcomes, [])["tracks"][0]["audio_quality"]
+        selection = quality_report["source_selection"]
+        self.assertEqual(selection["requested"], "high")
+        self.assertEqual(selection["selection_level"], "high")
+        self.assertEqual(selection["format_id"], "audio-256")
+        self.assertEqual(selection["abr"], 256)
+        self.assertEqual(quality_report["mp3_encoding"]["vbr_q"], 2)
+
+    def test_all_audio_downloads_finish_before_any_conversion(self):
+        requests = [
+            TrackRequest("Artist", "First", 1),
+            TrackRequest("Artist", "Second", 2),
+        ]
+        events = []
+
+        class MatchingConnector:
+            name = "jamendo"
+
+            def search(self, request):
+                return [candidate(title=request.title)]
+
+        class RecordingDownloader:
+            def download(self, selected, output_dir, file_stem, download_options):
+                events.append(f"download:{selected.title}")
+                path = output_dir / f"{file_stem}.ogg"
+                path.write_bytes(b"source audio")
+                return path
+
+        def recording_processor(processor, source_path, output_dir, file_stem, options):
+            events.append(f"convert:{source_path.name}")
+            return output_dir / f"{file_stem}.mp3"
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("orchestrator.HttpDownloader", RecordingDownloader):
+                with patch(
+                    "orchestrator.MediaProcessor.process",
+                    new=recording_processor,
+                ):
+                    outcomes = run_batch(
+                        requests,
+                        [MatchingConnector()],
+                        Path(temporary_directory),
+                    )
+
+        self.assertEqual(
+            events,
+            [
+                "download:First",
+                "download:Second",
+                "convert:01 - Artist - First.ogg",
+                "convert:02 - Artist - Second.ogg",
+            ],
+        )
+        self.assertEqual(
+            [outcome.status for outcome in outcomes],
+            [TrackStatus.DOWNLOADED, TrackStatus.DOWNLOADED],
+        )
+
+    def test_audio_downloads_reserve_duplicate_output_names_before_conversion(self):
+        requests = [
+            TrackRequest("Artist", "Song", 1),
+            TrackRequest("Artist", "Song", 1),
+        ]
+        downloaded_stems = []
+
+        class FakeDownloader:
+            def download(self, selected, output_dir, file_stem, download_options):
+                downloaded_stems.append(file_stem)
+                path = output_dir / f"{file_stem}.ogg"
+                path.write_bytes(b"source audio")
+                return path
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("orchestrator.HttpDownloader", FakeDownloader):
+                outcomes = run_batch(
+                    requests,
+                    [StaticConnector("archive", [candidate()])],
+                    Path(temporary_directory),
+                )
+
+        file_stem = make_file_stem(requests[0])
+        self.assertEqual(
+            downloaded_stems,
+            [file_stem, f"{file_stem} (2)"],
+        )
+        self.assertEqual(
+            [Path(outcome.downloaded_path).name for outcome in outcomes],
+            [f"{file_stem}.mp3", f"{file_stem} (2).mp3"],
+        )
+
+    def test_conversion_failure_preserves_raw_download_and_continues_batch(self):
+        requests = [
+            TrackRequest("Artist", "First", 1),
+            TrackRequest("Artist", "Second", 2),
+        ]
+
+        class MatchingConnector:
+            name = "jamendo"
+
+            def search(self, request):
+                return [candidate(title=request.title)]
+
+        class FakeDownloader:
+            def download(self, selected, output_dir, file_stem, download_options):
+                path = output_dir / f"{file_stem}.ogg"
+                path.write_bytes(selected.title.encode("utf-8"))
+                return path
+
+        def partially_failing_processor(
+            processor, source_path, output_dir, file_stem, options
+        ):
+            if "First" in file_stem:
+                raise DownloadFailure(
+                    "media", "media_processing_error", "invalid source audio"
+                )
+            return output_dir / f"{file_stem}.mp3"
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            output_dir = Path(temporary_directory)
+            with patch("orchestrator.HttpDownloader", FakeDownloader):
+                with patch(
+                    "orchestrator.MediaProcessor.process",
+                    new=partially_failing_processor,
+                ):
+                    outcomes = run_batch(
+                        requests,
+                        [MatchingConnector()],
+                        output_dir,
+                    )
+
+            preserved = Path(outcomes[0].preserved_source_path)
+            self.assertEqual(preserved.read_bytes(), b"First")
+            self.assertEqual(outcomes[0].status, TrackStatus.CONVERSION_ERROR)
+            self.assertEqual(outcomes[1].status, TrackStatus.DOWNLOADED)
+
+        def test_multiple_failed_sources_are_preserved_without_name_collisions(self):
+            requests = [
+                TrackRequest("Artist", "First", 1),
+                TrackRequest("Artist", "Second", 2),
+            ]
+
+            class MatchingConnector:
+                name = "jamendo"
+
+                def search(self, request):
+                    return [candidate(title=request.title)]
+
+            class FakeDownloader:
+                def download(self, selected, output_dir, file_stem, download_options):
+                    path = output_dir / "source.ogg"
+                    path.write_bytes(selected.title.encode("utf-8"))
+                    return path
+
+            def failing_processor(processor, source_path, output_dir, file_stem, options):
+                raise DownloadFailure(
+                    "media", "media_processing_error", "invalid source audio"
+                )
+
+            with tempfile.TemporaryDirectory() as temporary_directory:
+                output_dir = Path(temporary_directory)
+                with patch("orchestrator.HttpDownloader", FakeDownloader):
+                    with patch(
+                        "orchestrator.MediaProcessor.process",
+                        new=failing_processor,
+                    ):
+                        outcomes = run_batch(
+                            requests,
+                            [MatchingConnector()],
+                            output_dir,
+                        )
+
+                preserved_paths = [
+                    Path(outcome.preserved_source_path) for outcome in outcomes
+                ]
+                self.assertEqual(
+                    [outcome.status for outcome in outcomes],
+                    [TrackStatus.CONVERSION_ERROR, TrackStatus.CONVERSION_ERROR],
+                )
+                self.assertEqual(
+                    [path.name for path in preserved_paths],
+                    ["source.ogg", "source (2).ogg"],
+                )
+                self.assertEqual(
+                    [path.read_bytes() for path in preserved_paths],
+                    [b"First", b"Second"],
+                )
+
+    def test_download_failure_does_not_prevent_later_track_from_converting(self):
+        requests = [
+            TrackRequest("Artist", "First", 1),
+            TrackRequest("Artist", "Second", 2),
+        ]
+        events = []
+
+        class MatchingConnector:
+            name = "jamendo"
+
+            def search(self, request):
+                return [candidate(title=request.title)]
+
+        class PartiallyFailingDownloader:
+            def download(self, selected, output_dir, file_stem, download_options):
+                events.append(f"download:{selected.title}")
+                if selected.title == "First":
+                    raise DownloadFailure(
+                        "jamendo", "content_unavailable", "not available"
+                    )
+                path = output_dir / f"{file_stem}.ogg"
+                path.write_bytes(b"source audio")
+                return path
+
+        def recording_processor(processor, source_path, output_dir, file_stem, options):
+            events.append(f"convert:{file_stem}")
+            return output_dir / f"{file_stem}.mp3"
+
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            with patch("orchestrator.HttpDownloader", PartiallyFailingDownloader):
+                with patch(
+                    "orchestrator.MediaProcessor.process",
+                    new=recording_processor,
+                ):
+                    outcomes = run_batch(
+                        requests,
+                        [MatchingConnector()],
+                        Path(temporary_directory),
+                    )
+
+        self.assertEqual(outcomes[0].status, TrackStatus.DOWNLOAD_ERROR)
+        self.assertEqual(outcomes[1].status, TrackStatus.DOWNLOADED)
+        self.assertEqual(
+            events,
+            [
+                "download:First",
+                "download:Second",
+                "convert:02 - Artist - Second",
+            ],
+        )
     def test_authorized_candidate_wins_over_better_unavailable_result(self):
         unavailable = candidate(
             source="youtube",
@@ -370,13 +909,18 @@ class OrchestratorTests(unittest.TestCase):
         primary = candidate(source="jamendo", title="Song", artist="Artist")
         fallback = candidate(source="archive", title="Song", artist="Artist")
         request = TrackRequest("Artist", "Song", 1)
+        remaining_attempts = []
 
         class FallbackDownloader:
             def download(self, selected, output_dir, file_stem, download_options=None):
                 if selected.source == "jamendo":
+                    (output_dir / "partial-download.part").write_bytes(b"partial")
                     raise DownloadFailure(
                         "jamendo", "content_unavailable", "file no longer available"
                     )
+                remaining_attempts.append(
+                    sorted(path.name for path in output_dir.parent.iterdir())
+                )
                 path = output_dir / f"{file_stem}.mp3"
                 path.write_bytes(b"audio bytes")
                 return path
@@ -395,6 +939,8 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(outcomes[0].status, TrackStatus.DOWNLOADED)
         self.assertEqual(outcomes[0].selected_candidate.source, "archive")
         self.assertEqual(outcomes[0].failures[0].code, "content_unavailable")
+        self.assertEqual(len(remaining_attempts), 1)
+        self.assertEqual(len(remaining_attempts[0]), 1)
 
     def test_access_restriction_does_not_fall_back_to_another_source(self):
         youtube = candidate(
@@ -612,10 +1158,10 @@ class OrchestratorTests(unittest.TestCase):
                             RecordingConnector("archive", [fallback]),
                         ],
                         Path(temporary_directory),
-                        DownloadOptions.from_values("audio", "flac"),
+                        DownloadOptions.from_values("audio"),
                     )
 
-        self.assertEqual(outcomes[0].status, TrackStatus.DOWNLOAD_ERROR)
+        self.assertEqual(outcomes[0].status, TrackStatus.CONVERSION_ERROR)
         self.assertEqual(outcomes[0].selected_candidate.source, "jamendo")
         self.assertEqual(outcomes[0].failures[0].code, "missing_dependency")
         self.assertEqual(events, ["search:jamendo", "download:jamendo"])

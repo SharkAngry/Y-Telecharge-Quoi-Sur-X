@@ -4,6 +4,7 @@ import sys
 
 from application import process_tracks
 from models import (
+    AudioQuality,
     DownloadOptions,
     MediaMode,
     PermissionState,
@@ -46,10 +47,20 @@ def build_parser() -> argparse.ArgumentParser:
         "--format",
         dest="output_format",
         type=str.lower,
-        choices=("mp3", "flac", "wav", "mp4", "webm"),
+        choices=("mp3", "mp4", "webm"),
         help=(
-            "Format audio (mp3, flac, wav) ou conteneur vidéo (mp4, webm). "
-            "Sans option : format source en audio, mp4 en vidéo."
+            "Format audio MP3 ou conteneur vidéo MP4/WebM. "
+            "Par défaut : MP3 en audio, MP4 en vidéo."
+        ),
+    )
+    parser.add_argument(
+        "--quality",
+        type=str.lower,
+        choices=[quality.value for quality in AudioQuality],
+        help=(
+            "Préférence du flux source (YouTube quand les métadonnées le permettent). "
+            "MP3 VBR libmp3lame : low=q7, medium=q4, high=q2. Sans option : "
+            "source bestaudio actuel et encodage medium."
         ),
     )
     parser.add_argument(
@@ -76,7 +87,9 @@ def parse_cli_args(
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        options = DownloadOptions.from_values(args.mode, args.output_format)
+        options = DownloadOptions.from_values(
+            args.mode, args.output_format, args.quality
+        )
     except ValueError as exc:
         parser.error(str(exc))
     return args, options
@@ -127,7 +140,12 @@ def main() -> int:
 
     _print_summary(outcomes, input_errors, report_path, authorization_warnings)
     if any(
-        outcome.status in {TrackStatus.SOURCE_ERROR, TrackStatus.DOWNLOAD_ERROR}
+        outcome.status
+        in {
+            TrackStatus.SOURCE_ERROR,
+            TrackStatus.DOWNLOAD_ERROR,
+            TrackStatus.CONVERSION_ERROR,
+        }
         or outcome.search_incomplete
         or any(failure.code != "missing_credentials" for failure in outcome.failures)
         for outcome in outcomes

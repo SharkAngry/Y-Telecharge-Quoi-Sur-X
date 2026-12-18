@@ -50,9 +50,9 @@ python main.py morceaux.txt --output ./musique
 Le mode par défaut est `audio` :
 
 ```bash
-python main.py morceaux.txt --mode audio --format mp3
-python main.py morceaux.txt --mode audio --format flac
-python main.py morceaux.txt --mode audio --format wav
+python main.py morceaux.txt --mode audio --format mp3 --quality low
+python main.py morceaux.txt --mode audio --format mp3 --quality medium
+python main.py morceaux.txt --mode audio --format mp3 --quality high
 python main.py morceaux.txt --mode video --format mp4
 python main.py morceaux.txt --mode video --format webm
 ```
@@ -68,10 +68,14 @@ L'option facultative `--authorize-youtube VIDEO_ID` reste disponible pour
 consigner une attestation utilisateur, mais elle n'est plus nécessaire pour
 lancer le téléchargement et ne peut pas contourner un refus explicite.
 
-Sans `--format`, le mode audio conserve le format source et le mode vidéo
-sélectionne MP4. Les combinaisons audio/vidéo incompatibles sont refusées.
-En mode audio, MP3, FLAC et WAV sont convertis avec FFmpeg si le format source
-est différent; si le fichier est déjà au format demandé, FFmpeg n'est pas requis.
+Le mode audio produit uniquement du MP3; le mode vidéo sélectionne MP4 par défaut.
+Les combinaisons audio/vidéo incompatibles sont refusées. Les sources audio dans
+un autre format sont converties avec FFmpeg. Si la source est déjà un MP3
+compatible, la conversion est évitée.
+
+`--quality` influence la sélection du format audio YouTube lorsque les métadonnées
+le permettent, ainsi que la qualité d'encodage MP3. Sans `--quality`, la sélection
+YouTube par défaut est conservée.
 
 En mode AUDIO, YouTube est recherché en premier et son candidat suffisamment
 fiable est tenté avant toute autre source, même si sa permission reste `unknown`. Si la recherche se

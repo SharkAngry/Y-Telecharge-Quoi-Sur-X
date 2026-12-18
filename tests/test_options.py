@@ -7,23 +7,27 @@ from pathlib import Path
 from unittest.mock import patch
 
 import main
-from models import AudioFormat, DownloadOptions, MediaMode, VideoContainer
+from models import AudioFormat, AudioQuality, DownloadOptions, MediaMode, VideoContainer
 
 
 class DownloadOptionsTests(unittest.TestCase):
-    def test_audio_defaults_to_source_format(self):
+    def test_audio_defaults_to_mp3_without_a_source_quality_preference(self):
         options = DownloadOptions()
 
         self.assertEqual(options.mode, MediaMode.AUDIO)
-        self.assertIsNone(options.output_format)
+        self.assertEqual(options.output_format, AudioFormat.MP3)
+        self.assertIsNone(options.quality)
 
-    def test_accepts_each_audio_format(self):
-        for audio_format in AudioFormat:
-            with self.subTest(audio_format=audio_format):
-                options = DownloadOptions.from_values("AUDIO", audio_format.value)
+    def test_accepts_mp3_and_each_quality_level(self):
+        for quality in AudioQuality:
+            with self.subTest(quality=quality):
+                options = DownloadOptions.from_values(
+                    "AUDIO", AudioFormat.MP3.value, quality.value
+                )
 
                 self.assertEqual(options.mode, MediaMode.AUDIO)
-                self.assertEqual(options.output_format, audio_format)
+                self.assertEqual(options.output_format, AudioFormat.MP3)
+                self.assertEqual(options.quality, quality)
 
     def test_video_defaults_to_mp4_and_accepts_webm(self):
         self.assertEqual(
@@ -52,16 +56,27 @@ class DownloadOptionsTests(unittest.TestCase):
         for mode, output_format in (
             ("image", None),
             ("audio", "aac"),
+            ("audio", "flac"),
         ):
             with self.subTest(mode=mode, output_format=output_format):
                 with self.assertRaises(ValueError):
                     DownloadOptions.from_values(mode, output_format)
 
-    def test_cli_parser_keeps_audio_source_default(self):
+    def test_cli_parser_defaults_audio_to_mp3_and_keeps_source_quality_implicit(self):
         args, options = main.parse_cli_args(["morceaux.txt"])
 
         self.assertEqual(args.track_list.name, "morceaux.txt")
-        self.assertEqual(options, DownloadOptions())
+        self.assertEqual(options.output_format, AudioFormat.MP3)
+        self.assertIsNone(options.quality)
+
+    def test_cli_parser_accepts_each_quality_level(self):
+        for quality in AudioQuality:
+            with self.subTest(quality=quality):
+                _, options = main.parse_cli_args(
+                    ["morceaux.txt", "--quality", quality.value]
+                )
+
+                self.assertEqual(options.quality, quality)
 
     def test_cli_parser_defaults_video_to_mp4(self):
         _, options = main.parse_cli_args(["morceaux.txt", "--mode", "video"])
@@ -71,8 +86,6 @@ class DownloadOptionsTests(unittest.TestCase):
     def test_cli_parser_accepts_each_supported_mode_and_format(self):
         combinations = (
             ("audio", "mp3", AudioFormat.MP3),
-            ("audio", "flac", AudioFormat.FLAC),
-            ("audio", "wav", AudioFormat.WAV),
             ("video", "mp4", VideoContainer.MP4),
             ("video", "webm", VideoContainer.WEBM),
         )
@@ -93,7 +106,8 @@ class DownloadOptionsTests(unittest.TestCase):
     def test_cli_parser_rejects_incompatible_formats(self):
         for mode, output_format in (
             ("audio", "mp4"),
-            ("video", "flac"),
+            ("audio", "flac"),
+            ("video", "mp3"),
         ):
             with self.subTest(mode=mode, output_format=output_format):
                 with self.assertRaises(SystemExit) as raised:
@@ -109,6 +123,15 @@ class DownloadOptionsTests(unittest.TestCase):
                         )
 
                 self.assertEqual(raised.exception.code, 2)
+
+    def test_quality_is_rejected_for_video(self):
+        with self.assertRaises(SystemExit) as raised:
+            with contextlib.redirect_stderr(io.StringIO()):
+                main.parse_cli_args(
+                    ["morceaux.txt", "--mode", "video", "--quality", "high"]
+                )
+
+        self.assertEqual(raised.exception.code, 2)
 
     def test_main_passes_download_options_to_the_batch_runner(self):
         options = DownloadOptions.from_values("audio", "mp3")

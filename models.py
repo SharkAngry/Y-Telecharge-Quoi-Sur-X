@@ -17,10 +17,22 @@ class MediaMode(str, Enum):
     VIDEO = "video"
 
 
+class AudioQuality(str, Enum):
+    LOW = "low"
+    MEDIUM = "medium"
+    HIGH = "high"
+
+
+class AudioQualitySelectionStatus(str, Enum):
+    NOT_REQUESTED = "not_requested"
+    SELECTED = "selected"
+    FALLBACK = "fallback"
+    UNSUPPORTED = "unsupported"
+    NOT_SELECTED = "not_selected"
+
+
 class AudioFormat(str, Enum):
     MP3 = "mp3"
-    FLAC = "flac"
-    WAV = "wav"
 
 
 class VideoContainer(str, Enum):
@@ -32,16 +44,21 @@ class VideoContainer(str, Enum):
 class DownloadOptions:
     mode: MediaMode = MediaMode.AUDIO
     output_format: AudioFormat | VideoContainer | None = None
+    quality: AudioQuality | None = None
 
     def __post_init__(self):
         if self.mode is MediaMode.AUDIO:
-            if self.output_format is None or isinstance(
-                self.output_format, AudioFormat
-            ):
-                return
-            raise ValueError("AUDIO mode accepts only MP3, FLAC, or WAV.")
+            if self.output_format is None:
+                object.__setattr__(self, "output_format", AudioFormat.MP3)
+            elif not isinstance(self.output_format, AudioFormat):
+                raise ValueError("AUDIO mode accepts only MP3.")
+            if self.quality is not None and not isinstance(self.quality, AudioQuality):
+                raise ValueError("Quality must be LOW, MEDIUM, or HIGH.")
+            return
 
         if self.mode is MediaMode.VIDEO:
+            if self.quality is not None:
+                raise ValueError("Quality selection is available only in AUDIO mode.")
             if self.output_format is None:
                 object.__setattr__(self, "output_format", VideoContainer.MP4)
             elif not isinstance(self.output_format, VideoContainer):
@@ -55,6 +72,7 @@ class DownloadOptions:
         cls,
         mode: str | MediaMode = MediaMode.AUDIO,
         output_format: str | AudioFormat | VideoContainer | None = None,
+        quality: str | AudioQuality | None = None,
     ) -> "DownloadOptions":
         try:
             parsed_mode = (
@@ -76,16 +94,31 @@ class DownloadOptions:
                     parsed_format = VideoContainer(normalized_format)
                 except ValueError as exc:
                     raise ValueError(
-                        "Format must be MP3, FLAC, WAV, MP4, or WebM."
+                        "Format must be MP3, MP4, or WebM."
                     ) from exc
         else:
-            raise ValueError("Format must be MP3, FLAC, WAV, MP4, or WebM.")
+            raise ValueError("Format must be MP3, MP4, or WebM.")
 
-        return cls(mode=parsed_mode, output_format=parsed_format)
+        if quality is None or isinstance(quality, AudioQuality):
+            parsed_quality = quality
+        elif isinstance(quality, str):
+            try:
+                parsed_quality = AudioQuality(quality.lower())
+            except ValueError as exc:
+                raise ValueError("Quality must be LOW, MEDIUM, or HIGH.") from exc
+        else:
+            raise ValueError("Quality must be LOW, MEDIUM, or HIGH.")
+
+        return cls(
+            mode=parsed_mode,
+            output_format=parsed_format,
+            quality=parsed_quality,
+        )
 
 
 class TrackStatus(str, Enum):
     DOWNLOADED = "downloaded"
+    CONVERSION_ERROR = "conversion_error"
     NO_AUTHORIZED_SOURCE = "no_authorized_source"
     NO_CONFIDENT_MATCH = "no_confident_match"
     SOURCE_ERROR = "source_error"
@@ -117,6 +150,28 @@ class DownloadAuthorization:
 
 
 @dataclass
+class AudioQualitySelection:
+    requested: AudioQuality | None
+    status: AudioQualitySelectionStatus
+    reason: str | None = None
+    selection_level: AudioQuality | None = None
+    format_id: str | None = None
+    abr: float | None = None
+    asr: int | None = None
+    acodec: str | None = None
+    filesize: int | None = None
+    filesize_approx: int | None = None
+
+
+@dataclass
+class AudioQualityReport:
+    selection: AudioQualitySelection
+    encoder_quality: AudioQuality
+    mp3_vbr_quality: int
+    encoding_applied: bool | None = None
+
+
+@dataclass
 class Candidate:
     source: str
     source_id: str
@@ -132,6 +187,7 @@ class Candidate:
     match_score: float = 0.0
     title_match_score: float = 0.0
     artist_match_score: float = 0.0
+    audio_quality_selection: AudioQualitySelection | None = None
 
 
 @dataclass
@@ -151,3 +207,5 @@ class TrackOutcome:
     status: TrackStatus = TrackStatus.NO_AUTHORIZED_SOURCE
     downloaded_path: str | None = None
     selected_candidate: Candidate | None = None
+    audio_quality_report: AudioQualityReport | None = None
+    preserved_source_path: str | None = None

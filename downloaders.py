@@ -1,6 +1,8 @@
 from http.client import IncompleteRead
 import ipaddress
+import math
 import os
+import re
 import socket
 import tempfile
 from pathlib import Path
@@ -12,6 +14,9 @@ from download_errors import DownloadFailure, classify_http_status
 from media_processing import FFMPEG_INSTALL_HINT, find_ffmpeg
 from models import (
     AuthorizationBasis,
+    AudioQuality,
+    AudioQualitySelection,
+    AudioQualitySelectionStatus,
     Candidate,
     DownloadOptions,
     MediaMode,
@@ -357,6 +362,43 @@ class YtDlpDownloader:
                 options["format"] = f"best[ext={target}]"
         else:
             options["format"] = "bestaudio"
+            if download_options.quality is not None:
+                candidate.audio_quality_selection = AudioQualitySelection(
+                    requested=download_options.quality,
+                    status=AudioQualitySelectionStatus.NOT_SELECTED,
+                    reason="Audio format inspection has not completed.",
+                )
+                selection_options = {
+                    "quiet": True,
+                    "no_warnings": True,
+                    "skip_download": True,
+                    "noplaylist": True,
+                }
+                try:
+                    with yt_dlp.YoutubeDL(selection_options) as ydl:
+                        info = ydl.extract_info(candidate.page_url, download=False)
+                except yt_dlp.utils.DownloadError as exc:
+                    raise DownloadFailure(
+                        candidate.source,
+                        classify_yt_dlp_error(str(exc)),
+                        str(exc),
+                    ) from exc
+                except (ConnectionError, TimeoutError) as exc:
+                    raise DownloadFailure(
+                        candidate.source, "network_error", str(exc)
+                    ) from exc
+                except OSError as exc:
+                    raise DownloadFailure(
+                        candidate.source, "download_io_error", str(exc)
+                    ) from exc
+
+                selection = _select_audio_quality(
+                    info,
+                    download_options.quality,
+                )
+                candidate.audio_quality_selection = selection
+                if selection.status is AudioQualitySelectionStatus.SELECTED:
+                    options["format"] = selection.format_id
         try:
             with yt_dlp.YoutubeDL(options) as ydl:
                 result = ydl.download([candidate.page_url])
@@ -431,3 +473,112 @@ class YtDlpDownloader:
                 candidate.source, "missing_output_file", "yt-dlp reported success but no audio file exists."
             )
         return (matching_files or audio_files)[0]
+
+
+def _select_audio_quality(
+    info: object,
+    requested: AudioQuality,
+) -> AudioQualitySelection:
+    fallback = AudioQualitySelection(
+        requested=requested,
+        status=AudioQualitySelectionStatus.FALLBACK,
+        reason=(
+            "yt-dlp did not provide enough distinct, comparable audio format "
+            "metadata; using its bestaudio selection."
+        ),
+    )
+    if not isinstance(info, dict):
+        return fallback
+
+    formats = info.get("formats")
+    duration = _positive_number(info.get("duration"))
+    if not isinstance(formats, list):
+        return fallback
+
+    ranked_formats = []
+    for item in formats:
+        if not isinstance(item, dict):
+            continue
+        acodec = item.get("acodec")
+        if acodec == "none":
+            continue
+        if not isinstance(acodec, str) or not acodec:
+            continue
+        vcodec = item.get("vcodec")
+        if vcodec != "none":
+            continue
+
+        format_id = item.get("format_id")
+        if not isinstance(format_id, (str, int)) or isinstance(format_id, bool):
+            continue
+        format_id = str(format_id)
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", format_id):
+            continue
+
+        abr = _positive_number(item.get("abr"))
+        filesize = _positive_integer(item.get("filesize"))
+        filesize_approx = _positive_integer(item.get("filesize_approx"))
+        bitrate = abr
+        if bitrate is None:
+            size = filesize or filesize_approx
+            if size is None or duration is None:
+                continue
+            bitrate = size * 8 / duration / 1000
+
+        ranked_formats.append(
+            (
+                bitrate,
+                format_id,
+                abr,
+                _positive_integer(item.get("asr")),
+                acodec,
+                filesize,
+                filesize_approx,
+            )
+        )
+
+    if not ranked_formats or len({item[0] for item in ranked_formats}) < 2:
+        return fallback
+
+    ranked_formats.sort(key=lambda item: item[0])
+    if requested is AudioQuality.LOW:
+        selected_index = 0
+    elif requested is AudioQuality.MEDIUM:
+        selected_index = len(ranked_formats) // 2
+    else:
+        selected_index = len(ranked_formats) - 1
+
+    _, format_id, abr, asr, acodec, filesize, filesize_approx = ranked_formats[
+        selected_index
+    ]
+    return AudioQualitySelection(
+        requested=requested,
+        status=AudioQualitySelectionStatus.SELECTED,
+        reason=(
+            "Selected by relative ranking using abr or file size per duration "
+            "(low=min, medium=upper median, high=max); these are technical "
+            "proxies, not perceptual guarantees."
+        ),
+        selection_level=requested,
+        format_id=format_id,
+        abr=abr,
+        asr=asr,
+        acodec=acodec,
+        filesize=filesize,
+        filesize_approx=filesize_approx,
+    )
+
+
+def _positive_number(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def _positive_integer(value: object) -> int | None:
+    number = _positive_number(value)
+    return int(number) if number is not None else None
